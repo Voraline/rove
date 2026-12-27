@@ -1,8 +1,12 @@
-# The x86_64 Homebrew rustc/cmake run under Rosetta and cannot dlopen the
-# arm64-only libxcrun. bin/cargo wraps these settings.
 [env]
 CMAKE = "/opt/homebrew/bin/cmake"
+CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3 -ffp-contract=off"
+CXXFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3 -ffp-contract=off"
+CFLAGS_x86_64_pc_windows_msvc = "/arch:AVX2"
+CXXFLAGS_x86_64_pc_windows_msvc = "/arch:AVX2"
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
 
 [target.x86_64-pc-windows-msvc]
-# ship the CRT with the executable so the download works without extra DLLs.
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "target-cpu=x86-64-v3"]
