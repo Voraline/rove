@@ -57,13 +57,24 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// A synthetic recording (`.jsonl` text): "showcase", "sunset" or "city"
+/// The scene stream's newer records this module reads (`subscribe {caps}`): a page can
+/// list these instead of its own copy, so a newer module asks for what it can draw.
+#[wasm_bindgen]
+pub fn scene_caps() -> Array {
+    use crate::format::caps;
+    [caps::CLOCK, caps::CHAR_STATE, caps::TERRAIN, caps::LIGHTS, caps::EFFECTS, caps::GUIS].into_iter().map(JsValue::from_str).collect()
+}
+
+/// A synthetic recording (`.jsonl` text): "showcase", "sunset", "effects", "outfit" or "city"
 /// (about `parts` parts; default 6000). No real players in it.
 #[wasm_bindgen]
 pub fn synthetic(name: &str, parts: Option<u32>) -> Result<String, JsValue> {
     let rec = match name {
         "showcase" => crate::synth::showcase(),
         "sunset" => crate::synth::sunset(),
+        "valley" => crate::synth::valley(),
+        "effects" => crate::synth::effects(),
+        "outfit" => crate::synth::outfit(),
         "city" => crate::synth::city(parts.unwrap_or(6000).clamp(100, 50_000) as usize),
         _ => return Err(JsValue::from(js_sys::Error::new("Unknown synthetic scene"))),
     };
@@ -264,6 +275,55 @@ impl Viewer {
         }
     }
 
+    /// Image ids the scene draws with and the view doesn't have, nearest the camera first.
+    pub fn missing_images(&self) -> Array {
+        let out = Array::new();
+        if let Some(inner) = &self.inner {
+            for id in inner.viewer.missing_images() {
+                out.push(&JsValue::from_f64(id as f64));
+            }
+        }
+        out
+    }
+
+    /// The most pixels a side an image is uploaded with now: decode it at most
+    /// this large (`createImageBitmap`'s resizeWidth / resizeHeight).
+    pub fn image_cap(&self) -> u32 {
+        self.inner.as_ref().map_or(1024, |i| i.viewer.image_cap())
+    }
+
+    /// The most pixels a side image `id` should be decoded at (a clothing
+    /// template comes whole; the renderer scales it after padding its faces).
+    pub fn image_cap_for(&self, id: f64) -> u32 {
+        self.inner.as_ref().map_or(1024, |i| i.viewer.image_cap_for(id.max(0.0) as u64))
+    }
+
+    /// An image the page decoded (`createImageBitmap`, then a canvas's
+    /// `getImageData`): its straight RGBA pixels, `width` x `height`, for asset `id`.
+    pub fn add_image_rgba(&mut self, id: f64, width: u32, height: u32, rgba: &[u8]) -> Result<(), JsValue> {
+        let Some(inner) = self.inner.as_mut() else { return Ok(()) };
+        inner.viewer.add_image_rgba(id.max(0.0) as u64, width, height, rgba).map_err(|e| error(&e))
+    }
+
+    /// The worker couldn't give that image, or the browser couldn't decode it: draw without it.
+    pub fn image_failed(&mut self, id: f64) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.viewer.image_failed(id.max(0.0) as u64);
+        }
+    }
+
+    /// `{needed, ready, failed, missing}` for the images the scene draws with.
+    pub fn image_progress(&self) -> JsValue {
+        let Some(inner) = &self.inner else { return JsValue::NULL };
+        let p = inner.viewer.image_progress();
+        let o = Object::new();
+        set(&o, "needed", p.needed);
+        set(&o, "ready", p.ready);
+        set(&o, "failed", p.failed);
+        set(&o, "missing", p.missing);
+        o.into()
+    }
+
     /// "follow" | "orbit" | "fly" | "game".
     pub fn set_camera(&mut self, mode: &str) -> Result<(), JsValue> {
         let mode = CameraMode::parse(mode).ok_or_else(|| error("Unknown camera mode"))?;
@@ -388,10 +448,22 @@ impl Viewer {
         let o = Object::new();
         set(&o, "fps", s.fps);
         set(&o, "frame_ms", s.frame_ms);
+        set(&o, "build_ms", s.build_ms);
+        set(&o, "gpu_ms", s.gpu_ms);
+        set(&o, "culled", s.culled);
+        set(&o, "lod_dropped", s.lod_dropped);
+        set(&o, "low_poly", s.low_poly);
+        set(&o, "shadow_casters", s.shadow_casters);
+        set(&o, "uploaded", s.uploaded as f64);
+        set(&o, "part_budget", inner.viewer.part_budget());
         set(&o, "parts", s.parts);
         set(&o, "drawn", s.drawn);
         set(&o, "meshes", s.meshes);
         set(&o, "meshes_missing", s.meshes_missing);
+        set(&o, "images", s.images);
+        set(&o, "images_missing", s.images_missing);
+        set(&o, "mesh_bytes", s.mesh_bytes as f64);
+        set(&o, "image_bytes", s.image_bytes as f64);
         set(&o, "moving", s.moving);
         set(&o, "draw_calls", s.draw_calls);
         set(&o, "triangles", s.triangles as f64);
@@ -400,8 +472,20 @@ impl Viewer {
         set(&o, "quality", s.quality.as_str());
         set(&o, "msaa", s.msaa);
         set(&o, "shadow_map", s.shadow_map);
+        set(&o, "lights", s.lights);
+        set(&o, "lights_drawn", s.lights_drawn);
         set(&o, "width", s.width);
         set(&o, "height", s.height);
+        set(&o, "terrain_blocks", s.terrain_blocks);
+        set(&o, "terrain_regions", s.terrain_regions);
+        set(&o, "terrain_waiting", s.terrain_waiting);
+        set(&o, "emitters", s.effects.emitters);
+        set(&o, "particles", s.effects.particles);
+        set(&o, "beams", s.effects.beams);
+        set(&o, "trails", s.effects.trails);
+        set(&o, "guis", s.guis);
+        set(&o, "guis_drawn", s.guis_drawn);
+        set(&o, "gui_quads", s.gui_quads);
         set(&o, "camera", inner.viewer.view.camera.mode.name());
         o.into()
     }
@@ -520,6 +604,12 @@ impl Viewer {
         set(&o, "stale_samples", n as u32);
         set(&o, "moving", ip.moving() as u32);
         o.into()
+    }
+
+    /// The parts the stream should send at most for the quality now: pass it to
+    /// `scene_subscribe` (and `scene_focus`) as `max_parts`.
+    pub fn part_budget(&self) -> u32 {
+        self.inner.as_ref().map_or(Quality::Medium.part_budget(), |i| i.viewer.part_budget())
     }
 
     pub fn set_quality(&mut self, quality: &str) -> Result<(), JsValue> {

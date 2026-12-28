@@ -28,6 +28,9 @@ mod prediction_move_target;
 pub(crate) mod prediction_facing;
 #[path = "prediction_rewind.rs"]
 mod prediction_rewind;
+#[cfg(test)]
+#[path = "collider_rebuild_tests.rs"]
+mod collider_rebuild_tests;
 const DEFAULT_WORLD_BOUNDS: [f32; 6] = [-1.0e6, -1.0e6, -1.0e6, 1.0e6, 1.0e6, 1.0e6];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -678,7 +681,7 @@ impl LivePhysicsSimulator {
         let count = if let Some(p) = tanks {
             for (entry, &index) in cached.iter_mut().zip(&self.scratch) {
                 let tank = p.collider(index);
-                *entry = (tank.minimum, tank.maximum);
+                *entry = tank.bounds();
             }
             self.scratch.len()
         } else { 0 };
@@ -747,9 +750,9 @@ impl LivePhysicsSimulator {
             p.query(lo, hi, &mut self.scratch);
             let mut remaining = 32768usize;
             for &index in &self.scratch {
-                let tank = p.collider(index);
-                let start = [0,1,2].map(|i| lo[i].max(tank.minimum[i]));
-                let end = [0,1,2].map(|i| hi[i].min(tank.maximum[i]));
+                let (tank_min, tank_max) = p.collider(index).bounds();
+                let start = [0,1,2].map(|i| lo[i].max(tank_min[i]));
+                let end = [0,1,2].map(|i| hi[i].min(tank_max[i]));
                 if (0..3).any(|i| start[i] >= end[i]) || !grid.may_overlap(start,end) { continue; }
                 let last = end.map(|v| ((v / 4.).ceil() as i32).saturating_sub(1));
                 if !grid.visit(cells(start), last, remaining, |a,b,h| {
@@ -875,7 +878,8 @@ impl LivePhysicsSimulator {
             let point = old.support_point(self.motion.position, dims.root_half);
             // Rotated decks and curved tops leave empty corners inside
             // their world bounds. Only an unrotated block fills the box.
-            let left_bounds = [0,2].into_iter().any(|i| point[i] < c.minimum[i] || point[i] > c.maximum[i]);
+            let (cmin, cmax) = c.bounds();
+            let left_bounds = [0,2].into_iter().any(|i| point[i] < cmin[i] || point[i] > cmax[i]);
             let simple = c.kind == ShapeKind::Block && c.rotation == rove_client_core::physics::IDENTITY_ROTATION;
             if left_bounds || (!simple && !c.contains(point)) {
                 let next = humanoid_motion::probe_floor(&self.surfaces, self.motion.position,
@@ -2233,8 +2237,8 @@ fn resolve_snapshot_parts(
     let containing = scratch.iter().copied().find(|i| surfaces.collider(*i).contains(position));
     if let Some(index) = containing {
         let collider = *surfaces.collider(index);
-        let above = [position[0], collider.maximum[1] + 1.0, position[2]];
-        if let Some((distance, _)) = collider.raycast(above, [0.0, -1.0, 0.0], collider.maximum[1] - collider.minimum[1] + 2.0) {
+        let above = [position[0], collider.maximum()[1] + 1.0, position[2]];
+        if let Some((distance, _)) = collider.raycast(above, [0.0, -1.0, 0.0], collider.maximum()[1] - collider.minimum()[1] + 2.0) {
             let top = above[1] - distance + dims.leg + dims.root_half[1];
             if position[1] < top {
                 position[1] = top;
@@ -2355,6 +2359,32 @@ fn is_descendant_memo<'v>(
     distance.is_some_and(|d| d <= BOUND)
 }
 
+/// `is_descendant_memo` for a node visited from this view, starting from the
+/// parent its record holds (the parent `view.parent` would look up again).
+/// The first step answers from the memo without that lookup; otherwise the
+/// walk is `is_descendant_memo`'s own.
+fn node_is_descendant_memo<'v>(
+    view: &'v WorldView,
+    node: &ReadOnlyNode,
+    ancestor: &str,
+    known: &mut HashMap<&'v str, Option<usize>, foldhash::fast::RandomState>,
+) -> bool {
+    if node.id() == ancestor {
+        return true;
+    }
+    let rove_client_core::world::ReadOnlyField::Value(parent) = node.parent() else {
+        // No parent: the walk resolves to "not below" at its first step.
+        return false;
+    };
+    if parent == ancestor {
+        return true;
+    }
+    if let Some(&found) = known.get(parent) {
+        return found.is_some_and(|rest| 1 + rest <= 64);
+    }
+    is_descendant_memo(view, node.id(), ancestor, known)
+}
+
 fn is_descendant_of(view: &WorldView, id: &str, ancestor: &str) -> bool {
     if id == ancestor {
         return true;
@@ -2435,8 +2465,13 @@ pub(crate) struct ColliderMemo {
     // colliders are appended after all ordinary parts have been placed.
     mesh_floors: HashMap<u32, MeshFloor>,
     mesh_templates: MeshTemplates,
+    /// Mesh parts whose template build failed, by part: the record and size it
+    /// failed for, and how (see `MeshOutcome`).
+    mesh_outcomes: HashMap<Arc<str>, MeshOutcomeMemo, foldhash::fast::RandomState>,
     #[cfg(test)]
     template_hits: usize,
+    #[cfg(test)]
+    outcome_skips: usize,
     #[cfg(test)]
     disable_template: bool,
     #[cfg(test)]
@@ -2456,6 +2491,19 @@ pub(crate) struct ColliderMemo {
     /// The last build's surface and unanchored counts, to size this one.
     counts: [usize; 2],
 }
+
+/// A failed mesh build is a pure function of the part's record (its hull data
+/// and collision mode) and its collider's half size: the same record and size
+/// fail the same way, so the build is skipped instead of re-tessellated.
+struct MeshOutcomeMemo {
+    record: rove_client_core::world::RecordMark,
+    half: [u64; 3],
+    outcome: MeshOutcome,
+}
+
+/// Remembered failed mesh builds (about 80 bytes each); past this the memo
+/// starts over, which only costs the builds it saved.
+const MESH_OUTCOMES_MAX: usize = 65_536;
 
 struct WeldMemo {
     record: rove_client_core::world::RecordMark,
@@ -2628,9 +2676,9 @@ impl ColliderMemo {
         // A collision index is local to one build. Keep the compact source
         // key alongside each part, including all pieces of a mesh floor.
         if !self.parts.is_empty() && world.len() != 0 {
-            for (id,part) in &self.parts {
+            for part in self.parts.values() {
                 if part.floor_index == u32::MAX { continue; }
-                let Some(key) = received_instance_key(id) else { continue };
+                let Some(key) = part.key else { continue };
                 world.set_support_key(part.floor_index,key);
                 if let Some(mesh) = self.mesh_floors.get(&part.floor_index) {
                     for i in mesh.extra.clone() { world.set_support_key(i,key); }
@@ -3101,6 +3149,35 @@ struct MemoEntry {
     collider: Option<Box<MemoCollider>>,
     /// Build stamp of the last build that saw the part.
     stamp: u32,
+    /// What the build reads from the record besides the collider.
+    facts: PartFacts,
+    /// `received_instance_key` of the id the entry is keyed by.
+    key: Option<u64>,
+}
+
+/// Reads a rebuild makes of every part record that depend on the record
+/// alone. Records are replaced, never edited, so they are kept with the
+/// record mark and read again only when it changes.
+#[derive(Clone, Copy, Debug)]
+struct PartFacts {
+    /// The Material code a floor records, when the record has one.
+    material: Option<u16>,
+    /// The record has PhysicalConfigData (a mesh collider source).
+    mesh: bool,
+    /// `SurfaceMotion::floor` can give motion or touch the center memo:
+    /// without these properties it returns None and changes nothing.
+    may_move: bool,
+}
+
+impl PartFacts {
+    fn of(node: &ReadOnlyNode) -> Self {
+        Self {
+            material: node.property("Material").map(|raw| surface_material(&raw)),
+            mesh: node.has_property("PhysicalConfigData"),
+            may_move: ["AssemblyCenterOfMass", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
+                    "Velocity", "RotVelocity", "ReplicationPV"].iter().any(|key| node.has_property(key)),
+        }
+    }
 }
 
 // Repeated platforms and moving assemblies share a local-space tessellation.
@@ -3119,6 +3196,31 @@ struct MeshTemplates {
     entries: HashMap<MeshTemplateKey, MeshTemplate, foldhash::fast::RandomState>,
     pieces: usize,
     build: u64,
+}
+
+/// How a mesh's template build ends when it makes no template. Without this a
+/// scene at the 65,536-collider cap (Brookhaven) re-tessellated every mesh hull
+/// it could no longer place, on every rebuild (four a second), only to drop it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeshOutcome {
+    /// A hull is unusable or nothing was emitted: the build always fails.
+    Invalid,
+    /// A valid build emits this many colliders (the first replaces the part's
+    /// own box). It fails only when they do not fit under the cap.
+    Colliders(usize),
+}
+
+impl MeshOutcome {
+    /// The build's result at `start` colliders, exactly as `build_into` would
+    /// decide it: the first collider replaces the part's box, and extra `j`
+    /// (1-based) is refused when the scene already holds 65,536, which it does
+    /// at that point when `start + j - 1 >= 65,536`.
+    fn fails_at(self, start: usize) -> bool {
+        match self {
+            MeshOutcome::Invalid => true,
+            MeshOutcome::Colliders(n) => n >= 2 && start + n - 2 >= 65_536,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -3225,29 +3327,41 @@ impl MeshTemplate {
     // of local shapes and leave the parent box intact on a partial decode.
     fn build_into(hulls: &Arc<crate::physical_config::Hulls>, parent: &Collider,
         surfaces: &mut Vec<Collider>, index: usize, cache: &mut MeshTemplates) -> Option<()> {
+        Self::try_build_into(hulls,parent,surfaces,index,cache).ok()
+    }
+
+    /// `build_into`, saying how a failed build ends (see `MeshOutcome`).
+    fn try_build_into(hulls: &Arc<crate::physical_config::Hulls>, parent: &Collider,
+        surfaces: &mut Vec<Collider>, index: usize, cache: &mut MeshTemplates) -> Result<(), MeshOutcome> {
         const LIMIT: usize = MeshTemplates::MAX_PIECES;
         let half = parent.half;
         let frame = Collider::from_half(ShapeKind::Block,[0.;3],crate::physics_sender::IDENTITY,half,false);
-        let pieces = crate::owned_part_scene::MeshPiece::from_hulls(hulls)?;
+        let pieces = crate::owned_part_scene::MeshPiece::from_hulls(hulls).ok_or(MeshOutcome::Invalid)?;
         let mut local = Vec::new();
         let mut first = None;
         let start = surfaces.len();
         let mut overflow = false;
+        // Colliders the build emits; once over the cap only counted, so a
+        // failed build still learns its whole outcome (once per pair).
+        let mut emitted = 0usize;
         for piece in pieces {
             let valid = piece.walk(&frame,|c| {
+                emitted += 1;
+                if overflow { return; }
                 if first.is_some() && surfaces.len() >= 65_536 { overflow = true; return; }
                 let p = LocalPiece {kind:c.kind, center:c.center, rotation:c.rotation, half:c.half};
                 let collider = p.placed(parent);
                 if first.is_none() { first = Some(collider); } else { surfaces.push(collider); }
                 if local.len() < LIMIT { local.push(p); }
             });
-            if overflow || valid.is_none() { surfaces.truncate(start); return None; }
+            if valid.is_none() { surfaces.truncate(start); return Err(MeshOutcome::Invalid); }
         }
-        surfaces[index] = first?;
+        if overflow { surfaces.truncate(start); return Err(MeshOutcome::Colliders(emitted)); }
+        surfaces[index] = first.ok_or(MeshOutcome::Invalid)?;
         if surfaces.len()-start < LIMIT {
             cache.insert(Self {source:Arc::downgrade(hulls),half,pieces:local.into_boxed_slice(),used:0});
         }
-        Some(())
+        Ok(())
     }
 }
 
@@ -3647,7 +3761,9 @@ fn received_surfaces_near(
     memo.floor_grids.clear();
     let materials = &mut memo.floor_materials;
     materials.clear();
-    let mut surfaces = Vec::with_capacity(memo.counts[0]);
+    // Room for a little growth over the last build, so a scene that gains
+    // a few parts is not doubled (and then copied down) on every rebuild.
+    let mut surfaces = Vec::with_capacity(memo.counts[0] + memo.counts[0] / 32);
     let mut terrain_owner = None;
     memo.stamp = memo.stamp.wrapping_add(1);
     memo.mesh_templates.begin_build();
@@ -3693,7 +3809,7 @@ fn received_surfaces_near(
             let (Some(root), Some(ws)) = (exclude_root, workspace) else { return };
             memo.pair_rules.insert(node.shared_id());
             if node.property_bool("Enabled") == Some(false)
-                || !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known) { return; }
+                || !node_is_descendant_memo(view, &node, ws, &mut in_workspace_known) { return; }
             if let (Some(a), Some(b)) = (received_reference(node.property("Part0")),
                 received_reference(node.property("Part1"))) {
                 if a == root { blocked.insert(b); }
@@ -3708,7 +3824,7 @@ fn received_surfaces_near(
             return;
         }
         if mount_link(node.class_name()) {
-            if workspace.is_some_and(|ws| !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known)) {
+            if workspace.is_some_and(|ws| !node_is_descendant_memo(view, &node, ws, &mut in_workspace_known)) {
                 return;
             }
             // Socket offsets also depend on ancestor frames, not just the
@@ -3757,7 +3873,7 @@ fn received_surfaces_near(
         // The server's session-local network id: Terrain is always server-owned.
         if node.class_name() == "Terrain" {
             memo.terrain_ids.push(node.shared_id());
-            if workspace.is_some_and(|ws| !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known)) {
+            if workspace.is_some_and(|ws| !node_is_descendant_memo(view, &node, ws, &mut in_workspace_known)) {
                 return;
             }
             if terrain_owner.is_none() {
@@ -3879,8 +3995,10 @@ fn received_surfaces_near(
             return;
         }
         let mut old_index = u32::MAX;
-        let collider = match parts.get_mut(node.id()) {
-            Some(entry) => {
+        // One lookup per part: the entry stays borrowed for this visit.
+        let entry = match parts.entry(node.shared_id()) {
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let entry = slot.into_mut();
                 if !entry.record.is(&node) {
                     let updated = MemoCollider::of(part_collider(view, &node));
                     if previous.is_some() && entry.floor_index != u32::MAX
@@ -3893,6 +4011,7 @@ fn received_surfaces_near(
                     }
                     entry.collider = updated;
                     entry.record = node.record_mark();
+                    entry.facts = PartFacts::of(&node);
                 } else {
                     old_index = entry.floor_index;
                 }
@@ -3901,22 +4020,24 @@ fn received_surfaces_near(
                 entry.component = 0;
                 entry.welded_floor = false;
                 entry.inherits_motion = false;
-                entry.collider.as_deref().map(MemoCollider::collider)
+                entry
             }
-            None => {
-                let collider = part_collider(view, &node);
-                parts.insert(node.shared_id(), MemoEntry {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let key = received_instance_key(slot.key());
+                slot.insert(MemoEntry {
                     component: 0,
                     welded_floor: false,
                     inherits_motion: false,
                     floor_index: u32::MAX,
                     record: node.record_mark(),
-                    collider: MemoCollider::of(collider),
+                    collider: MemoCollider::of(part_collider(view, &node)),
                     stamp,
-                });
-                collider
+                    facts: PartFacts::of(&node),
+                    key,
+                })
             }
         };
+        let collider = entry.collider.as_deref().map(MemoCollider::collider);
         if let Some((bounds, anchored)) = collider {
             // Keep excluded parts in the weld graph: a nonblocking root
             // can still place a collidable deck.
@@ -3925,23 +4046,25 @@ fn received_surfaces_near(
             // it is checked on every build (only for colliders).
             let in_character = exclude_character.is_some_and(|char_id| {
                 matches!(node.parent(), rove_client_core::world::ReadOnlyField::Value(p) if p == char_id)
-                    || is_descendant_memo(view, node.id(), char_id, &mut in_character_known)
+                    || node_is_descendant_memo(view, &node, char_id, &mut in_character_known)
             });
-            let in_workspace = workspace.is_none_or(|ws| is_descendant_memo(view, node.id(), ws, &mut in_workspace_known));
+            let in_workspace = workspace.is_none_or(|ws| node_is_descendant_memo(view, &node, ws, &mut in_workspace_known));
             if !in_character && in_workspace && surfaces.len() + unanchored.len() < 65_536 {
-                if node.has_property("PhysicalConfigData") {
+                if entry.facts.mesh {
                     let reuse = if previous.is_some() {
                         memo.mesh_floors.get(&old_index).map(|m| (old_index,m.extra.clone(),m.source.clone()))
                     } else { None };
                     mesh_parts.push((node.shared_id(),reuse));
                 }
                 if anchored {
-                    if let Some(raw) = node.property("Material") {
-                        record_material(materials, surfaces.len(), surface_material(&raw));
+                    if let Some(code) = entry.facts.material {
+                        record_material(materials, surfaces.len(), code);
                     }
-                    parts.get_mut(node.id()).unwrap().floor_index = surfaces.len() as u32;
-                    SurfaceMotion::collect(floor_motion, surfaces.len(),
-                        SurfaceMotion::floor(view, &node, (bounds.center,bounds.rotation), &mut memo.floor_centers));
+                    entry.floor_index = surfaces.len() as u32;
+                    if entry.facts.may_move {
+                        SurfaceMotion::collect(floor_motion, surfaces.len(),
+                            SurfaceMotion::floor(view, &node, (bounds.center,bounds.rotation), &mut memo.floor_centers));
+                    }
                     surfaces.push(bounds);
                 } else {
                     unanchored.push((bounds, node.shared_id()));
@@ -4061,10 +4184,13 @@ fn received_surfaces_near(
                     memo.floor_groups[word] |= 1u64 << (part.component % 64);
                 }
             }
-            if let Some(raw) = view.read_only_node(id).and_then(|node| node.property("Material")) {
-                record_material(materials, surfaces.len(), surface_material(&raw));
+            // The facts were read from this record in this build's scan.
+            let facts = parts.get(id).map(|part| part.facts);
+            if let Some(code) = facts.and_then(|f| f.material) {
+                record_material(materials, surfaces.len(), code);
             }
             SurfaceMotion::collect(floor_motion, surfaces.len(), inherited.or_else(|| {
+                if !facts?.may_move { return None; }
                 SurfaceMotion::floor(view, &view.read_only_node(id)?, (bounds.center,bounds.rotation), &mut memo.floor_centers)
             }));
             surfaces.push(bounds);
@@ -4102,22 +4228,44 @@ fn received_surfaces_near(
             source
         } else {
             let Some(node) = view.read_only_node(&id) else { continue };
-            let Some(hulls) = crate::owned_part_scene::MeshPiece::source(&node) else { continue };
             if rove_client_core::physics::OrientedBox::new(parent.center,parent.half,parent.rotation).is_err() {
                 continue;
             }
+            // The same record and size failed before: it fails again here
+            // (Brookhaven's scene sits at the collider cap, and every mesh past
+            // it was decoded and tessellated four times a second to be dropped).
+            let half = parent.half.map(|h| (h + 0.0).to_bits());
+            if memo.mesh_outcomes.get(&id).is_some_and(|m| m.record.is(&node) && m.half == half
+                && m.outcome.fails_at(start))
+            {
+                #[cfg(test)]
+                { memo.outcome_skips += 1; }
+                continue;
+            }
+            let failed = |outcomes: &mut HashMap<Arc<str>, MeshOutcomeMemo, foldhash::fast::RandomState>, outcome: MeshOutcome| {
+                if outcomes.len() >= MESH_OUTCOMES_MAX { outcomes.clear(); }
+                outcomes.insert(id.clone(), MeshOutcomeMemo { record: node.record_mark(), half, outcome });
+            };
+            let Some(hulls) = crate::owned_part_scene::MeshPiece::source(&node) else {
+                failed(&mut memo.mesh_outcomes, MeshOutcome::Invalid);
+                continue;
+            };
             #[cfg(test)]
             if memo.disable_template { memo.mesh_templates.clear(); }
             #[cfg(test)]
             if memo.single_template { memo.mesh_templates.keep_one(); }
             if let Some(template) = memo.mesh_templates.get(&hulls,parent.half) {
-                if start + template.pieces.len() - 1 > 65_536 { continue; }
+                if start + template.pieces.len() - 1 > 65_536 {
+                    failed(&mut memo.mesh_outcomes, MeshOutcome::Colliders(template.pieces.len()));
+                    continue;
+                }
                 surfaces[index as usize] = template.pieces[0].placed(&parent);
                 surfaces.extend(template.pieces[1..].iter().map(|p|p.placed(&parent)));
                 #[cfg(test)]
                 { memo.template_hits += 1; }
-            } else if MeshTemplate::build_into(&hulls,&parent,&mut surfaces,index as usize,
-                &mut memo.mesh_templates).is_none() {
+            } else if let Err(outcome) = MeshTemplate::try_build_into(&hulls,&parent,&mut surfaces,index as usize,
+                &mut memo.mesh_templates) {
+                failed(&mut memo.mesh_outcomes, outcome);
                 continue;
             }
             Arc::downgrade(&hulls)
@@ -4137,6 +4285,13 @@ fn received_surfaces_near(
     }
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.stamp == stamp);
+    // Their remembered failures go with them: a mark keeps its record's
+    // allocation, so a part that left (streamed out, destroyed) must not pin
+    // it until the memo fills.
+    if !memo.mesh_outcomes.is_empty() {
+        let parts = &memo.parts;
+        memo.mesh_outcomes.retain(|id, _| parts.contains_key(&**id));
+    }
     memo.floor_centers.retain(|key, saved| saved.is_some() && memo.parts.contains_key(key));
     memo.counts[0] = surfaces.len();
     if materials.capacity() > materials.len().saturating_mul(4).max(64) {
@@ -6280,7 +6435,7 @@ impl LocalPrediction {
                 if let Some(grid) = sim.surfaces.floor_grids.iter().find(|g| g.range.contains(&index)) {
                     let support = sim.surfaces.collider(floor.collider);
                     let point = floor.support_point(sim.state.center,sim.dimensions().root_half);
-                    return Some(grid.at(point, support.minimum, support.maximum));
+                    return Some(grid.at(point, support.minimum(), support.maximum()));
                 }
                 self.collider_memo.floor_materials.get(index).copied()
             }).filter(|&code| crate::rust_host::enums::catalog_name("Material", code.into()).is_some())
@@ -9079,7 +9234,7 @@ mod tests {
             sim.step_once([0.;3],None,None).unwrap();
             assert!(sim.state.grounded, "rear corner still supported on {:?}", deck.kind);
             sim.step_once([0.;3],None,None).unwrap();
-            assert!(sim.state.center[0] < deck.maximum[0] && sim.state.center[2] < deck.maximum[2]);
+            assert!(sim.state.center[0] < deck.maximum()[0] && sim.state.center[2] < deck.maximum()[2]);
             assert!(!sim.state.grounded && sim.motion.floor.is_none(), "{:?}", deck.kind);
             assert_eq!(sim.motion.state, humanoid_motion::FREEFALL);
             assert_eq!(sim.launch_drift, [120.,120.]);
@@ -10290,7 +10445,7 @@ mod tests {
         let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
         let parents = test_parents();
         let near = |c: &Collider, min: [f64; 3], max: [f64; 3]| {
-            (0..3).all(|i| (c.minimum[i] - min[i]).abs() < 1e-3 && (c.maximum[i] - max[i]).abs() < 1e-3)
+            (0..3).all(|i| (c.minimum()[i] - min[i]).abs() < 1e-3 && (c.maximum()[i] - max[i]).abs() < 1e-3)
         };
         let closed = received_surfaces_excluding_and_terrain(&world.view(), &parents, None, None, None).0;
         assert!(closed.iter().any(|c| near(c, [20., 0., -0.25], [25., 8., 0.25])), "closed leaf: {closed:?}");
@@ -10416,7 +10571,7 @@ mod tests {
                 now += COLLIDER_REUSE_SECONDS + 0.01;
                 let surfaces = &prediction.cached_colliders.as_ref().unwrap().surfaces;
                 assert!((0..surfaces.len()).map(|i| surfaces.collider(i as u32)).any(|c| (0..3).all(|i|
-                    (c.center[i]-center[i]).abs()<1e-4 && (c.maximum[i]-c.center[i]-half[i]).abs()<1e-4
+                    (c.center[i]-center[i]).abs()<1e-4 && (c.maximum()[i]-c.center[i]-half[i]).abs()<1e-4
                 )), "{class} at {center:?}");
             };
             check(&world, [23.,4.,0.], [2.,0.5,0.5]);
@@ -10581,6 +10736,174 @@ mod tests {
         assert_eq!(full.len(),65_535);
         assert_eq!(full[0],parent);
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn remembered_mesh_outcomes_decide_builds_exactly_as_a_fresh_build() {
+        // A failed build's outcome, learned once, says whether a build at any
+        // other collider count fails, exactly as building it again would.
+        let value = serde_json::json!({"$bytes_hex":crate::physical_config::tests::platform_hex(5)});
+        let hulls = crate::physical_config::collision_hulls(&value,None).unwrap();
+        let parent = Collider::from_half(ShapeKind::Block,[30.,5.,0.],
+            [0.,0.,1.,0.,1.,0.,-1.,0.,0.],[12.,1.,2.],false);
+        let mut probe = vec![parent];
+        MeshTemplate::build_into(&hulls,&parent,&mut probe,0,&mut MeshTemplates::default()).unwrap();
+        let n = probe.len();
+        assert!(n >= 3);
+        // Learned over the cap: the whole count, though the build stopped early.
+        let mut over = vec![parent;65_536];
+        let outcome = MeshTemplate::try_build_into(&hulls,&parent,&mut over,0,&mut MeshTemplates::default()).unwrap_err();
+        assert_eq!(outcome,MeshOutcome::Colliders(n));
+        assert_eq!(over.len(),65_536);
+        for start in (65_536-n-2)..=(65_536+2) {
+            let mut fresh = vec![parent;start];
+            let built = MeshTemplate::build_into(&hulls,&parent,&mut fresh,0,&mut MeshTemplates::default());
+            assert_eq!(built.is_none(),outcome.fails_at(start),"start={start}");
+            if built.is_none() { assert_eq!(fresh,vec![parent;start]); }
+        }
+        // A template hit refuses the same starts the remembered outcome does.
+        for start in (65_536-n-2)..=(65_536+2) {
+            if outcome.fails_at(start) { assert!(start + n - 1 > 65_536,"start={start}"); }
+        }
+        // An unusable hull set fails at any size.
+        let mut bad = (*hulls).clone();
+        for hull in &mut bad.hulls { hull.truncate(3); }
+        let bad = Arc::new(bad);
+        let mut surfaces = vec![parent];
+        assert_eq!(MeshTemplate::try_build_into(&bad,&parent,&mut surfaces,0,&mut MeshTemplates::default()),
+            Err(MeshOutcome::Invalid));
+        assert_eq!(surfaces,vec![parent]);
+        assert!(MeshOutcome::Invalid.fails_at(0));
+        assert!(!MeshOutcome::Colliders(1).fails_at(70_000));
+    }
+
+    #[test]
+    fn a_scene_at_the_collider_cap_builds_the_same_world_with_remembered_mesh_outcomes() {
+        // Plain parts fill the scene to just under the cap, so the first
+        // meshes fit and the rest are refused. Rebuild after moving some:
+        // a memo that remembers the refusals must build the very world a
+        // fresh memo builds, while skipping the refused meshes' tessellation.
+        use serde_json::json;
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        let config = crate::physical_config::tests::platform_hex(5);
+        for i in 0..65_500u32 {
+            nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","parent":"1:4",
+                "properties":{"Anchored":true,"CanCollide":true,"Size":[1,1,1],
+                    "CFrame":{"position":[(i%256)*2,100+(i/256)*2,40],"rotation_id":2}}}));
+        }
+        for i in 0..24 {
+            nodes.push(json!({"id":format!("mesh{i}"),"class_name":"MeshPart","parent":"1:4",
+                "properties":{"Anchored":true,"CanCollide":true,"Size":[24+i%3,2,4],
+                    "CFrame":{"position":[i%8*30,5,i/8*10],"rotation_id":2},
+                    "PhysicalConfigData":{"$bytes_hex":config}}}));
+        }
+        let mut store = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let build = |memo:&mut ColliderMemo, view:&rove_client_core::world::WorldView| {
+            let (surfaces,_) = received_surfaces_memo(view,&parents,None,None,None,memo);
+            memo.finish_world(surfaces)
+        };
+        let mut kept = ColliderMemo::default();
+        let mut skips = 0;
+        for step in 0..3u32 {
+            if step > 0 {
+                // Move a few meshes and one part; the rest keep their records.
+                let seq = 10 + step * 100;
+                let mut actions:Vec<_> = (0..4u32).map(|j| json!({"sequence":seq+j,"kind":"set","id":format!("mesh{}",j*6),
+                    "fields":{"CFrame":{"position":[j*6%8*30,5+step,j*6/8*10],"rotation_id":2}}})).collect();
+                actions.push(json!({"sequence":seq+4,"kind":"set","id":"p0",
+                    "fields":{"CFrame":{"position":[0,100+step,40],"rotation_id":2}}}));
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq+4,"actions":actions})).unwrap();
+            }
+            let view = store.view();
+            let before = kept.outcome_skips;
+            let remembered = build(&mut kept,&view);
+            skips += kept.outcome_skips - before;
+            let fresh = build(&mut ColliderMemo::default(),&view);
+            assert_eq!(remembered.len(),fresh.len(),"step {step}");
+            for i in 0..fresh.len() as u32 { assert_eq!(remembered.collider(i),fresh.collider(i),"step {step} collider {i}"); }
+            assert!(fresh.len() >= 65_500 && fresh.len() <= 65_537,"{}",fresh.len());
+        }
+        // The cap refused some meshes, and the rebuilds skipped them.
+        assert!(!kept.mesh_outcomes.is_empty());
+        assert!(skips > 0);
+    }
+
+    #[test]
+    fn remembered_mesh_failures_follow_record_changes_removals_and_the_cap() {
+        // Every change a refused mesh can see: its size, its hull data
+        // (unusable and back), its CollisionFidelity (Box and back), its
+        // removal and a new part under the same id, and the scene dropping
+        // below the cap. After each, the kept memo builds what a fresh one
+        // builds, and parts that left take their entries with them.
+        use serde_json::json;
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        let config = crate::physical_config::tests::platform_hex(5);
+        let mesh = |i:u32, size:[u32;3]| json!({"id":format!("mesh{i}"),"class_name":"MeshPart","parent":"1:4",
+            "properties":{"Anchored":true,"CanCollide":true,"Size":size,
+                "CFrame":{"position":[i%8*30,5,i/8*10],"rotation_id":2},
+                "PhysicalConfigData":{"$bytes_hex":config}}});
+        for i in 0..65_500u32 {
+            nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","parent":"1:4",
+                "properties":{"Anchored":true,"CanCollide":true,"Size":[1,1,1],
+                    "CFrame":{"position":[(i%256)*2,100+(i/256)*2,40],"rotation_id":2}}}));
+        }
+        for i in 0..24 { nodes.push(mesh(i,[24+i%3,2,4])); }
+        let mut store = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let build = |memo:&mut ColliderMemo, view:&rove_client_core::world::WorldView| {
+            let (surfaces,_) = received_surfaces_memo(view,&parents,None,None,None,memo);
+            memo.finish_world(surfaces)
+        };
+        let mut kept = ColliderMemo::default();
+        let mut seq = 10u64;
+        let mut apply = |store:&mut rove_client_core::world::WorldStore, actions:Vec<serde_json::Value>| {
+            let actions:Vec<_> = actions.into_iter().map(|mut a| { seq += 1; a["sequence"] = json!(seq); a }).collect();
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+        };
+        let set = |id:&str, key:&str, value:serde_json::Value| json!({"kind":"set","id":id,"fields":{(key):value}});
+        let compare = |kept:&mut ColliderMemo, store:&rove_client_core::world::WorldStore, label:&str| -> usize {
+            let view = store.view();
+            let remembered = build(kept,&view);
+            let fresh = build(&mut ColliderMemo::default(),&view);
+            assert_eq!(remembered.len(),fresh.len(),"{label}");
+            for i in 0..fresh.len() as u32 { assert_eq!(remembered.collider(i),fresh.collider(i),"{label} collider {i}"); }
+            fresh.len()
+        };
+        compare(&mut kept,&store,"start");
+        compare(&mut kept,&store,"again");
+        let refused:Vec<String> = kept.mesh_outcomes.keys().map(|k| k.to_string()).collect();
+        assert!(refused.len() >= 4,"{refused:?}");
+        let (a,b,c,d) = (&refused[0],&refused[1],&refused[2],&refused[3]);
+        // A refused mesh shrinks, gets unusable hulls, turns Box, and is
+        // destroyed and made again (as a smaller mesh) under its id.
+        apply(&mut store,vec![set(a,"Size",json!([2,2,2]))]);
+        compare(&mut kept,&store,"resized");
+        apply(&mut store,vec![set(b,"PhysicalConfigData",json!({"$bytes_hex":"00"}))]);
+        compare(&mut kept,&store,"unusable hulls");
+        assert!(matches!(kept.mesh_outcomes.get(b.as_str()).map(|m| m.outcome),Some(MeshOutcome::Invalid)));
+        apply(&mut store,vec![set(c,"CollisionFidelity",json!({"$enum":2}))]);
+        compare(&mut kept,&store,"box fidelity");
+        apply(&mut store,vec![json!({"kind":"remove","id":d})]);
+        compare(&mut kept,&store,"destroyed");
+        assert!(!kept.mesh_outcomes.contains_key(d.as_str()),"a destroyed part keeps no entry");
+        let mut again = mesh(0,[3,2,3]);
+        again["id"] = json!(d);
+        apply(&mut store,vec![json!({"kind":"create","node":again})]);
+        compare(&mut kept,&store,"made again");
+        // The scene drops well below the cap: every mesh fits again, the
+        // ones the memo refused included, and back to their old data.
+        apply(&mut store,(0..2_000u32).map(|i| json!({"kind":"remove","id":format!("p{i}")})).collect());
+        let below = compare(&mut kept,&store,"below the cap");
+        apply(&mut store,vec![set(b,"PhysicalConfigData",json!({"$bytes_hex":config})),
+            set(c,"CollisionFidelity",json!({"$enum":0}))]);
+        let restored = compare(&mut kept,&store,"restored");
+        assert!(restored > below,"the restored meshes build again: {restored} vs {below}");
+        assert!(restored < 65_536 - 100);
     }
 
     #[test]
@@ -11764,9 +12087,9 @@ mod tests {
         let view = world.view();
         let parents = test_parents();
         let none = received_surfaces_excluding_and_terrain(&view, &parents, None, None, None).0;
-        assert!(none.iter().all(|b| b.maximum[1] < 200.), "{none:?}");
+        assert!(none.iter().all(|b| b.maximum()[1] < 200.), "{none:?}");
         let floor = received_surfaces_excluding_and_terrain(&view, &parents, None, None, Some(4.0)).0;
-        assert!(floor.iter().any(|b| b.maximum[1] == 4.0));
+        assert!(floor.iter().any(|b| b.maximum()[1] == 4.0));
     }
 
     #[test]

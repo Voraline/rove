@@ -13,6 +13,9 @@ use rove_scene_format::{mesh, Look, MeshKind, MeshRef, Shape};
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
+    /// Texture coordinates (0, 0 = the image's top left), as Roblox's meshes
+    /// carry them; the R6 body boxes' point into the clothing template.
+    pub uv: [f32; 2],
 }
 
 /// A mesh on the CPU: triangles with counter-clockwise front faces.
@@ -39,7 +42,11 @@ impl CpuMesh {
     }
 
     fn push(&mut self, position: Vec3, normal: Vec3) -> u32 {
-        self.vertices.push(Vertex { position: position.to_array(), normal: normal.to_array() });
+        self.push_uv(position, normal, [0.0; 2])
+    }
+
+    fn push_uv(&mut self, position: Vec3, normal: Vec3, uv: [f32; 2]) -> u32 {
+        self.vertices.push(Vertex { position: position.to_array(), normal: normal.to_array(), uv });
         (self.vertices.len() - 1) as u32
     }
 
@@ -92,12 +99,55 @@ pub enum MeshKey {
     /// A box with rounded edges: the stand-in for a mesh that can't load
     /// (it reads as "a thing this big" rather than as a brick).
     Rounded,
+    /// R6 body parts with classic clothing: unit boxes whose faces carry
+    /// the 585 x 559 template's torso, right limb and left limb layout
+    /// (`textures::template`), generated here.
+    R6Torso,
+    R6RightLimb,
+    R6LeftLimb,
     /// A mesh asset (RSM1), by Roblox asset id.
     Asset(u64),
+    /// Fewer facets of the round shapes, for parts small on screen (`cull.rs`):
+    /// a far ball or pole looks the same with an eighth of the triangles.
+    BallLow,
+    CylinderXLow,
+    CylinderYLow,
+    /// A mesh asset's simplified triangles (`simplify`), for parts small on
+    /// screen: the same vertices, a fraction of the triangles.
+    AssetLow(u64),
+    /// One region's terrain of one material (`terrain::mesh_key`).
+    Terrain(u64),
 }
 
 impl MeshKey {
-    pub const PRIMITIVES: [MeshKey; 8] = [MeshKey::Block, MeshKey::Wedge, MeshKey::CornerWedge, MeshKey::CylinderX, MeshKey::CylinderY, MeshKey::Ball, MeshKey::Head, MeshKey::Rounded];
+    pub const PRIMITIVES: [MeshKey; 14] = [
+        MeshKey::Block,
+        MeshKey::Wedge,
+        MeshKey::CornerWedge,
+        MeshKey::CylinderX,
+        MeshKey::CylinderY,
+        MeshKey::Ball,
+        MeshKey::Head,
+        MeshKey::Rounded,
+        MeshKey::BallLow,
+        MeshKey::CylinderXLow,
+        MeshKey::CylinderYLow,
+        MeshKey::R6Torso,
+        MeshKey::R6RightLimb,
+        MeshKey::R6LeftLimb,
+    ];
+
+    /// The shape drawn for a part this key draws when it is small on screen:
+    /// the round shapes with fewer facets, the rounded stand-in as a plain box.
+    pub fn low_poly(self) -> MeshKey {
+        match self {
+            MeshKey::Ball => MeshKey::BallLow,
+            MeshKey::CylinderX => MeshKey::CylinderXLow,
+            MeshKey::CylinderY => MeshKey::CylinderYLow,
+            MeshKey::Rounded => MeshKey::Block,
+            other => other,
+        }
+    }
 
     /// The CPU mesh of a primitive (`None` for assets).
     pub fn primitive(self) -> Option<CpuMesh> {
@@ -110,7 +160,13 @@ impl MeshKey {
             MeshKey::Ball => sphere(32, 20),
             MeshKey::Head => head(28),
             MeshKey::Rounded => rounded_box(0.18, 4),
-            MeshKey::Asset(_) => return None,
+            MeshKey::BallLow => sphere(12, 8),
+            MeshKey::CylinderXLow => cylinder(true, 12),
+            MeshKey::CylinderYLow => cylinder(false, 12),
+            MeshKey::R6Torso => template_box(crate::textures::template::TORSO),
+            MeshKey::R6RightLimb => template_box(crate::textures::template::RIGHT_LIMB),
+            MeshKey::R6LeftLimb => template_box(crate::textures::template::LEFT_LIMB),
+            MeshKey::Asset(_) | MeshKey::AssetLow(_) | MeshKey::Terrain(_) => return None,
         })
     }
 }
@@ -131,6 +187,41 @@ pub fn block() -> CpuMesh {
         let (u, v) = (u * 0.5, v * 0.5);
         m.polygon(&[c - u - v, c + u - v, c + u + v, c - u + v], Vec3::ZERO);
     }
+    // Each face 0..1 across (a SpecialMesh Brick's texture covers every face).
+    for (i, vert) in m.vertices.iter_mut().enumerate() {
+        vert.uv = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]][i % 4];
+    }
+    m
+}
+
+/// A unit box whose six faces show the rectangles of a clothing template
+/// region (`rects`: pixels of the 585 x 559 template), each face seen from
+/// outside upright (the top's lower edge meets the front, the bottom's upper
+/// edge too), as Roblox's classic R6 body parts wear a Shirt or Pants.
+pub fn template_box(region: crate::textures::template::Region) -> CpuMesh {
+    use crate::textures::template;
+    let mut m = CpuMesh::default();
+    // (outward normal, the face's "right" as seen from outside, its "down", its rectangle)
+    let faces = [
+        (Vec3::NEG_Z, Vec3::NEG_X, Vec3::NEG_Y, region.front),
+        (Vec3::Z, Vec3::X, Vec3::NEG_Y, region.back),
+        (Vec3::X, Vec3::NEG_Z, Vec3::NEG_Y, region.right),
+        (Vec3::NEG_X, Vec3::Z, Vec3::NEG_Y, region.left),
+        // Top: seen from above with the front at the bottom of the picture.
+        (Vec3::Y, Vec3::NEG_X, Vec3::NEG_Z, region.top),
+        // Bottom: seen from below with the front at the top of the picture.
+        (Vec3::NEG_Y, Vec3::NEG_X, Vec3::Z, region.bottom),
+    ];
+    for (n, right, down, rect) in faces {
+        let base = m.vertices.len() as u32;
+        let c = n * 0.5;
+        for (a, b) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            let p = c + right * (a - 0.5) + down * (b - 0.5);
+            m.push_uv(p, n, template::uv(rect, a, b));
+        }
+        m.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    m.orient();
     m
 }
 
@@ -337,10 +428,37 @@ pub fn from_rsm1(mesh: &mesh::Mesh) -> CpuMesh {
     } else {
         smooth_normals(&mesh.positions, &mesh.indices)
     };
-    for (p, nrm) in mesh.positions.iter().zip(normals) {
-        out.vertices.push(Vertex { position: *p, normal: nrm.to_array() });
+    let uvs = mesh.uvs.len() == n;
+    for (i, (p, nrm)) in mesh.positions.iter().zip(normals).enumerate() {
+        let uv = if uvs { mesh.uvs[i].map(|c| if c.is_finite() { c } else { 0.0 }) } else { [0.0; 2] };
+        out.vertices.push(Vertex { position: *p, normal: nrm.to_array(), uv });
     }
     out
+}
+
+/// A mesh asset's box: its centre and its size (an axis with no extent counts as 1).
+pub fn unit_frame(info: &MeshInfo) -> (Vec3, Vec3) {
+    let extent = info.max - info.min;
+    let e = Vec3::new(fit_axis(1.0, extent.x).recip(), fit_axis(1.0, extent.y).recip(), fit_axis(1.0, extent.z).recip());
+    ((info.min + info.max) * 0.5, e)
+}
+
+/// Moves a mesh asset into a unit box centred on the origin, as the
+/// primitives are (`geometry` places it with that in mind): the vertex shader
+/// then knows where on the part's box every point lies (a face decal is
+/// projected onto the box's front). Normals keep pointing the same way.
+pub fn normalize(mesh: &mut CpuMesh, info: &MeshInfo) {
+    let (centre, extent) = unit_frame(info);
+    for v in &mut mesh.vertices {
+        v.position = ((Vec3::from(v.position) - centre) / extent).to_array();
+        v.normal = (Vec3::from(v.normal) * extent).normalize_or(Vec3::Y).to_array();
+    }
+}
+
+/// Whether a decoded RSM1 mesh carries texture coordinates worth drawing a
+/// texture with (not all zero).
+pub fn has_uvs(mesh: &mesh::Mesh) -> bool {
+    mesh.uvs.len() == mesh.positions.len() && mesh.uvs.iter().any(|uv| uv[0] != 0.0 || uv[1] != 0.0)
 }
 
 /// Area-weighted vertex normals.
@@ -360,6 +478,59 @@ pub fn smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<Vec3> {
     acc.into_iter().map(|v| v.normalize_or(Vec3::Y)).collect()
 }
 
+/// Grid cells along a mesh's longest side when it is simplified for parts
+/// small on screen (at most ~48 pixels across on low quality, 16 on high).
+pub const LOD_CELLS: u32 = 14;
+/// Meshes with fewer triangles than this are drawn whole at any size.
+pub const LOD_MIN_TRIANGLES: usize = 192;
+
+/// A mesh's triangles simplified by vertex clustering: the vertices in each
+/// cell of a grid with `cells` cells along the mesh's longest side become the
+/// cell's first vertex; triangles that collapse, and repeats, go. The indices
+/// refer to the mesh's own vertices (no new vertex data: the GPU keeps one
+/// vertex buffer and draws either index range). Empty when it saves little
+/// (under a third of the triangles) or the mesh is too small to bother.
+pub fn simplify(mesh: &CpuMesh, cells: u32) -> Vec<u32> {
+    if mesh.triangles() < LOD_MIN_TRIANGLES || cells == 0 {
+        return Vec::new();
+    }
+    let (lo, hi) = mesh.bounds();
+    let extent = (hi - lo).max_element();
+    if !(extent > 0.0) || !extent.is_finite() {
+        return Vec::new();
+    }
+    let step = extent / cells as f32;
+    let span = cells + 1;
+    let mut reps: crate::fasthash::FastMap<u32, u32> = Default::default();
+    let rep: Vec<u32> = mesh
+        .vertices
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let c = ((Vec3::from(v.position) - lo) / step).floor().clamp(Vec3::ZERO, Vec3::splat(cells as f32));
+            let cell = (c.x as u32 * span + c.y as u32) * span + c.z as u32;
+            *reps.entry(cell).or_insert(i as u32)
+        })
+        .collect();
+    let mut seen: crate::fasthash::FastSet<(u32, u32, u32)> = Default::default();
+    let mut out = Vec::new();
+    for tri in mesh.indices.chunks_exact(3) {
+        let (Some(&a), Some(&b), Some(&c)) = (rep.get(tri[0] as usize), rep.get(tri[1] as usize), rep.get(tri[2] as usize)) else { continue };
+        if a == b || b == c || a == c {
+            continue;
+        }
+        // The same triangle with the same winding, whichever corner it starts at.
+        let key = if a < b && a < c { (a, b, c) } else if b < c { (b, c, a) } else { (c, a, b) };
+        if seen.insert(key) {
+            out.extend_from_slice(&[a, b, c]);
+        }
+    }
+    if out.is_empty() || out.len() * 3 > mesh.indices.len() * 2 {
+        return Vec::new();
+    }
+    out
+}
+
 /// What the view knows about a loaded mesh asset.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshInfo {
@@ -367,12 +538,15 @@ pub struct MeshInfo {
     pub max: Vec3,
     pub vertices: u32,
     pub triangles: u32,
+    /// It has texture coordinates (a texture can be drawn on it).
+    pub uvs: bool,
 }
 
 impl MeshInfo {
     pub fn of(mesh: &CpuMesh) -> MeshInfo {
         let (min, max) = mesh.bounds();
-        MeshInfo { min, max, vertices: mesh.vertices.len() as u32, triangles: mesh.triangles() as u32 }
+        let uvs = mesh.vertices.iter().any(|v| v.uv != [0.0; 2]);
+        MeshInfo { min, max, vertices: mesh.vertices.len() as u32, triangles: mesh.triangles() as u32, uvs }
     }
 }
 
@@ -394,6 +568,21 @@ pub struct Geometry {
 impl Geometry {
     fn primitive(key: MeshKey, scale: Vec3) -> Geometry {
         Geometry { key, scale, offset: Vec3::ZERO, tint: Vec3::ONE, two_sided: false, waiting_for: None }
+    }
+
+    /// The box this geometry fills in its part's space (`vertex * scale + offset`):
+    /// a primitive is a unit shape; a mesh asset spans `info` (its own bounds).
+    pub fn local_bounds(&self, info: Option<MeshInfo>) -> (Vec3, Vec3) {
+        let (lo, hi) = match (self.key, info) {
+            (MeshKey::Asset(_), Some(i)) => {
+                // In the unit box the mesh is uploaded in (`normalize`).
+                let (centre, extent) = unit_frame(&i);
+                ((i.min - centre) / extent, (i.max - centre) / extent)
+            }
+            _ => (Vec3::splat(-0.5), Vec3::splat(0.5)),
+        };
+        let (a, b) = (lo * self.scale + self.offset, hi * self.scale + self.offset);
+        (a.min(b), a.max(b))
     }
 }
 
@@ -425,8 +614,10 @@ pub fn geometry(look: &Look, mesh: Option<&MeshRef>, loaded: impl Fn(u64) -> Opt
                     5 => {
                         // FileMesh: the mesh at its own size times Scale (not the part's size).
                         if mesh.mesh != 0 {
-                            if loaded(mesh.mesh).is_some() {
-                                Geometry { key: MeshKey::Asset(mesh.mesh), scale, offset, tint: Vec3::ONE, two_sided: true, waiting_for: None }
+                            if let Some(info) = loaded(mesh.mesh) {
+                                // In the unit box the mesh is uploaded in (`normalize`).
+                                let (centre, extent) = unit_frame(&info);
+                                Geometry { key: MeshKey::Asset(mesh.mesh), scale: scale * extent, offset: offset + centre * scale, tint: Vec3::ONE, two_sided: true, waiting_for: None }
                             } else {
                                 Geometry { waiting_for: Some(mesh.mesh), ..boxed }
                             }
@@ -450,8 +641,10 @@ pub fn geometry(look: &Look, mesh: Option<&MeshRef>, loaded: impl Fn(u64) -> Opt
                             let fit = Vec3::new(fit_axis(size.x, extent.x), fit_axis(size.y, extent.y), fit_axis(size.z, extent.z));
                             let given = Vec3::from(mesh.scale);
                             let scale = if given.is_finite() && given.min_element() > 0.0 { given } else { fit };
-                            let centre = (info.min + info.max) * 0.5;
-                            Geometry { key: MeshKey::Asset(mesh.mesh), scale, offset: -centre * scale, tint: Vec3::ONE, two_sided: true, waiting_for: None }
+                            // Uploaded centred in a unit box (`normalize`): the box's centre
+                            // lands on the part's.
+                            let (_, extent) = unit_frame(&info);
+                            Geometry { key: MeshKey::Asset(mesh.mesh), scale: scale * extent, offset: Vec3::ZERO, tint: Vec3::ONE, two_sided: true, waiting_for: None }
                         }
                         None => Geometry { waiting_for: Some(mesh.mesh), ..boxed },
                     };
@@ -511,6 +704,33 @@ mod tests {
     }
 
     #[test]
+    fn a_detailed_mesh_simplifies_to_a_fraction_of_its_triangles_on_its_own_vertices() {
+        // A 64 x 40 sphere (5 000 triangles) on a 14-cell grid.
+        let ball = sphere(64, 40);
+        let lod = simplify(&ball, LOD_CELLS);
+        assert!(!lod.is_empty());
+        let (full, low) = (ball.triangles(), lod.len() / 3);
+        assert!(low * 3 < full, "{low} of {full}");
+        assert!(low > 100, "still a ball: {low}");
+        assert!(lod.iter().all(|&i| (i as usize) < ball.vertices.len()), "indices into the same vertices");
+        // No collapsed or repeated triangles.
+        let mut seen = std::collections::HashSet::new();
+        for t in lod.chunks_exact(3) {
+            assert!(t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+            let k = if t[0] < t[1] && t[0] < t[2] { (t[0], t[1], t[2]) } else if t[1] < t[2] { (t[1], t[2], t[0]) } else { (t[2], t[0], t[1]) };
+            assert!(seen.insert(k));
+        }
+        // It still spans the same box (a far part keeps its size and place).
+        let used: Vec<Vec3> = lod.iter().map(|&i| Vec3::from(ball.vertices[i as usize].position)).collect();
+        let (lo, hi) = used.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), p| (a.min(*p), b.max(*p)));
+        assert!((hi - lo - Vec3::ONE).abs().max_element() < 0.1, "{lo} {hi}");
+        // Small meshes, and meshes the grid can't shrink much, are drawn whole.
+        assert!(simplify(&MeshKey::Block.primitive().unwrap(), LOD_CELLS).is_empty());
+        assert!(simplify(&sphere(64, 40), 1000).is_empty(), "a fine grid saves too little");
+        assert!(simplify(&CpuMesh::default(), LOD_CELLS).is_empty());
+    }
+
+    #[test]
     fn primitives_are_closed_unit_shapes_facing_out() {
         let block = block();
         assert_eq!((block.vertices.len(), block.triangles()), (24, 12));
@@ -522,6 +742,14 @@ mod tests {
             assert!((hi - lo - Vec3::ONE).abs().max_element() < 1e-4, "{key:?} is a unit shape: {lo} {hi}");
         }
         assert!(MeshKey::Asset(5).primitive().is_none());
+        // The low-facet shapes have far fewer triangles; everything else draws as itself.
+        for (full, low) in [(MeshKey::Ball, MeshKey::BallLow), (MeshKey::CylinderX, MeshKey::CylinderXLow), (MeshKey::CylinderY, MeshKey::CylinderYLow)] {
+            assert_eq!(full.low_poly(), low);
+            assert!(low.primitive().unwrap().triangles() * 2 < full.primitive().unwrap().triangles(), "{low:?}");
+        }
+        assert_eq!(MeshKey::Rounded.low_poly(), MeshKey::Block);
+        assert_eq!(MeshKey::Asset(5).low_poly(), MeshKey::Asset(5));
+        assert_eq!(MeshKey::Wedge.low_poly(), MeshKey::Wedge);
     }
 
     #[test]
@@ -566,22 +794,31 @@ mod tests {
         let mp = mesh_ref(MeshKind::MeshPart, 0, 77, [2.0, 1.0, 0.5]);
         let g = geometry(&part, Some(&mp), none);
         assert_eq!((g.key, g.waiting_for), (MeshKey::Block, Some(77)));
-        let info = MeshInfo { min: Vec3::new(-1.0, 0.0, -1.0), max: Vec3::new(1.0, 2.0, 1.0), vertices: 3, triangles: 1 };
+        let info = MeshInfo { min: Vec3::new(-1.0, 0.0, -1.0), max: Vec3::new(1.0, 2.0, 1.0), vertices: 3, triangles: 1, uvs: false };
         let g = geometry(&part, Some(&mp), |id| (id == 77).then_some(info));
         assert_eq!(g.key, MeshKey::Asset(77));
-        assert_eq!(g.scale, Vec3::new(2.0, 1.0, 0.5));
-        // The mesh's centre (0, 1, 0) lands on the part's centre.
-        assert_eq!(Vec3::new(0.0, 1.0, 0.0) * g.scale + g.offset, Vec3::ZERO);
+        // The mesh is drawn from its unit box (2 x 2 x 2 here): Size / MeshSize times that,
+        // and the box's centre lands on the part's.
+        assert_eq!(g.scale, Vec3::new(4.0, 2.0, 1.0));
+        assert_eq!(g.offset, Vec3::ZERO);
         assert!(g.two_sided);
+        // A point of the original mesh ends up where Size / MeshSize puts it.
+        let mut cpu = CpuMesh { vertices: vec![Vertex { position: [1.0, 2.0, -1.0], normal: [0.0, 1.0, 0.0], uv: [0.0; 2] }], indices: vec![] };
+        normalize(&mut cpu, &info);
+        let drawn = Vec3::from(cpu.vertices[0].position) * g.scale + g.offset;
+        assert!((drawn - (Vec3::new(1.0, 2.0, -1.0) - Vec3::new(0.0, 1.0, 0.0)) * Vec3::new(2.0, 1.0, 0.5)).length() < 1e-5, "{drawn}");
+        assert_eq!(cpu.vertices[0].normal, [0.0, 1.0, 0.0]);
         // MeshSize unknown (an axis of 0): the mesh's box fills the Size.
         let unknown = mesh_ref(MeshKind::MeshPart, 0, 77, [0.0; 3]);
         let g = geometry(&part, Some(&unknown), |_| Some(info));
-        assert_eq!(g.scale, Vec3::new(2.0, 1.0, 1.0));
+        assert_eq!(g.scale, Vec3::new(4.0, 2.0, 2.0));
 
         // A FileMesh keeps its own size times Scale, plus Offset.
         let fm = mesh_ref(MeshKind::SpecialMesh, 5, 9, [2.0, 2.0, 2.0]);
         let g = geometry(&part, Some(&fm), |_| Some(info));
-        assert_eq!((g.key, g.scale, g.offset), (MeshKey::Asset(9), Vec3::splat(2.0), Vec3::new(0.0, 0.5, 0.0)));
+        assert_eq!((g.key, g.scale), (MeshKey::Asset(9), Vec3::splat(4.0)));
+        // Its centre (0, 1, 0) times Scale, plus Offset (0, 0.5, 0).
+        assert_eq!(g.offset, Vec3::new(0.0, 2.5, 0.0));
         // Other SpecialMesh types scale the part's size.
         let head = mesh_ref(MeshKind::SpecialMesh, 0, 0, [1.25; 3]);
         let g = geometry(&look(Shape::Block, [2.0, 1.0, 1.0]), Some(&head), none);
@@ -591,6 +828,50 @@ mod tests {
         assert_eq!((g.key, g.scale), (MeshKey::Ball, Vec3::new(2.0, 1.0, 2.0)));
         let cyl = mesh_ref(MeshKind::CylinderMesh, 0, 0, [1.0; 3]);
         assert_eq!(geometry(&look(Shape::Block, [1.0, 3.0, 1.0]), Some(&cyl), none).key, MeshKey::CylinderY);
+    }
+
+    #[test]
+    fn r6_template_boxes_put_each_face_of_the_template_where_roblox_does() {
+        use crate::textures::template::{self, LEFT_LIMB, RIGHT_LIMB, TORSO};
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5;
+        for (key, region) in [(MeshKey::R6Torso, TORSO), (MeshKey::R6RightLimb, RIGHT_LIMB), (MeshKey::R6LeftLimb, LEFT_LIMB)] {
+            let m = key.primitive().unwrap();
+            assert_eq!((m.vertices.len(), m.triangles()), (24, 12));
+            let uv_at = |p: [f32; 3], n: [f32; 3]| m.vertices.iter().find(|v| v.position == p && v.normal == n).map(|v| v.uv).unwrap();
+            // Front (-Z): its top left, seen from the front, is the character's right (+X) shoulder.
+            assert!(near(uv_at([0.5, 0.5, -0.5], [0.0, 0.0, -1.0]), template::uv(region.front, 0.0, 0.0)));
+            assert!(near(uv_at([-0.5, -0.5, -0.5], [0.0, 0.0, -1.0]), template::uv(region.front, 1.0, 1.0)));
+            // Back (+Z): seen from behind, its top left is the character's left (-X).
+            assert!(near(uv_at([-0.5, 0.5, 0.5], [0.0, 0.0, 1.0]), template::uv(region.back, 0.0, 0.0)));
+            // Right side (+X): its left edge meets the back, its right edge the front.
+            assert!(near(uv_at([0.5, 0.5, 0.5], [1.0, 0.0, 0.0]), template::uv(region.right, 0.0, 0.0)));
+            assert!(near(uv_at([0.5, 0.5, -0.5], [1.0, 0.0, 0.0]), template::uv(region.right, 1.0, 0.0)));
+            // Left side (-X): its left edge meets the front.
+            assert!(near(uv_at([-0.5, 0.5, -0.5], [-1.0, 0.0, 0.0]), template::uv(region.left, 0.0, 0.0)));
+            // Top: its lower edge meets the front's upper edge; bottom: its upper edge the front's lower.
+            assert!(near(uv_at([0.5, 0.5, -0.5], [0.0, 1.0, 0.0]), template::uv(region.top, 0.0, 1.0)));
+            assert!(near(uv_at([0.5, -0.5, -0.5], [0.0, -1.0, 0.0]), template::uv(region.bottom, 0.0, 0.0)));
+            // Every UV lies in its face's rectangle.
+            for v in &m.vertices {
+                let px = [v.uv[0] * template::WIDTH, v.uv[1] * template::HEIGHT];
+                assert!(template::all().iter().any(|r| px[0] >= r[0] && px[0] <= r[0] + r[2] && px[1] >= r[1] && px[1] <= r[1] + r[3]), "{px:?}");
+            }
+        }
+        // The wrap is continuous round the torso: R, F, L, B left to right in the template.
+        assert_eq!(TORSO.right[0] + TORSO.right[2] + 2.0, TORSO.front[0]);
+        assert_eq!(TORSO.front[0] + TORSO.front[2] + 2.0, TORSO.left[0]);
+    }
+
+    #[test]
+    fn decoded_meshes_keep_their_texture_coordinates() {
+        let m = mesh::Mesh { positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], normals: vec![], uvs: vec![[0.0, 0.0], [1.0, 0.0], [f32::NAN, 1.0]], indices: vec![0, 1, 2] };
+        assert!(has_uvs(&m));
+        let cpu = from_rsm1(&m);
+        assert_eq!(cpu.vertices[1].uv, [1.0, 0.0]);
+        assert_eq!(cpu.vertices[2].uv, [0.0, 1.0], "a broken coordinate reads as 0");
+        assert!(MeshInfo::of(&cpu).uvs);
+        let none = mesh::Mesh { uvs: vec![], ..m };
+        assert!(!has_uvs(&none) && !MeshInfo::of(&from_rsm1(&none)).uvs);
     }
 
     #[test]

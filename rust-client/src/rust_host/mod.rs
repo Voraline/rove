@@ -10,6 +10,8 @@ mod smooth_damp;
 mod avatar;
 mod avatar_collision;
 #[cfg(test)]
+pub(crate) mod rigpose_identity;
+#[cfg(test)]
 mod stream_prefetch_tests;
 pub mod actor_shadow;
 mod actor_movement;
@@ -81,6 +83,8 @@ pub mod live_explore;
 pub mod live_input;
 /// Native `live_scene_<verb>` requests: the 3D view's scene stream (features wave C).
 pub mod live_scene;
+/// The 3D view's smooth terrain (blocks of replicated voxels).
+pub(crate) mod live_terrain;
 #[cfg(test)]
 mod live_scene_tests;
 pub mod live_world;
@@ -102,6 +106,7 @@ pub(crate) mod player_lifecycle;
 pub(crate) mod program_context;
 pub mod remotes;
 pub mod render_steps;
+pub mod oth;
 pub mod scheduler;
 pub mod script_threads;
 pub mod sequences;
@@ -142,6 +147,7 @@ pub mod small_map;
 pub mod override_map;
 pub mod world;
 pub(crate) mod web_lookup;
+pub(crate) mod voice_chat;
 pub(crate) mod world_aliases;
 mod wrap_preview;
 
@@ -208,6 +214,10 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     script_bytes::install(lua, ctx)?;
     derived_reads::install(ctx);
     script_threads::install(lua)?;
+    // `oth` reads the hook-thread origin registry the scheduler/script/debug
+    // oracles consult; it only needs its app-data table created before any hook
+    // runs, so install order relative to the scheduler does not matter.
+    oth::install(lua)?;
     utf8_ext::install(lua)?;
     // Roblox's deprecated global spellings, still present there: Game,
     // Workspace, Wait, Delay, Spawn, ypcall, elapsedTime and ElapsedTime.
@@ -352,6 +362,8 @@ mod env_fidelity_tests;
 mod errors_tests;
 #[cfg(test)]
 mod executor_members_tests;
+#[cfg(test)]
+mod executor_demand_tests;
 #[cfg(test)]
 mod host_helper_closures_tests;
 #[cfg(test)]

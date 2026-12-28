@@ -4,7 +4,10 @@
 //! parts with their shape, size, CFrame, colour, material (approximated),
 //! transparency and reflectance; MeshParts and SpecialMeshes with their real
 //! meshes; characters with name tags; Lighting (time of day, sun, ambient,
-//! fog, Atmosphere) and a procedural sky; soft sun shadows.
+//! fog, Atmosphere) and a procedural sky; soft sun shadows; PointLights,
+//! SpotLights and SurfaceLights (`lights.rs`); Neon's glow (bloom on High, a
+//! halo around each glowing part below it); BillboardGuis and SurfaceGuis
+//! with their frames and text (`gui.rs`).
 //!
 //! It reads the session worker's live scene stream (`RSC1` frames and `RSM1`
 //! meshes, crate `rove-scene-format`) and draws with wgpu:
@@ -20,10 +23,15 @@
 //! unit-testable); [`Viewer`] adds the GPU device and the renderer.
 
 pub mod camera;
+pub mod cull;
 pub mod draw;
+pub mod fasthash;
+pub mod effects;
 pub mod gpu;
+pub mod gui;
 pub mod interp;
 pub mod lighting;
+pub mod lights;
 pub mod materials;
 pub mod meshes;
 pub mod picking;
@@ -32,6 +40,8 @@ pub mod recording;
 pub mod shadows;
 pub mod sky;
 pub mod synth;
+pub mod terrain;
+pub mod textures;
 
 #[cfg(feature = "native")]
 pub mod native;
@@ -42,11 +52,12 @@ pub use camera::{CameraMode, Pointer, PointerKind};
 pub use gpu::Gpu;
 pub use rove_scene_format as format;
 
-use draw::{flags, Batch, DrawList, DrawStats, Instance, LineVertex, Uniforms};
+use draw::{flags, Batch, DrawList, DrawStats, Instance, LineVertex, TexSet, Uniforms};
+use fasthash::{FastMap, FastSet};
 use format::{part_flags, Record, Shape};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use meshes::{MeshInfo, MeshKey};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// How much work each frame does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -58,6 +69,9 @@ pub enum Quality {
     /// 2048 shadow map (9 taps), 4x MSAA, clouds, Neon glow, up to 2 pixels per CSS pixel.
     High,
 }
+
+/// Neon parts that get a halo (below High) at most, the nearest first.
+pub const MAX_HALOS: usize = 256;
 
 impl Quality {
     pub fn parse(s: &str) -> Option<Quality> {
@@ -97,6 +111,27 @@ impl Quality {
             Quality::High => 9.0,
         }
     }
+    /// Local lights (PointLight, SpotLight, SurfaceLight) the shaders draw at most.
+    pub fn max_lights(self) -> usize {
+        match self {
+            Quality::Low => 4,
+            Quality::Medium => 12,
+            Quality::High => lights::MAX_LIGHTS,
+        }
+    }
+    /// Studs from the camera past which local lights fade out.
+    pub fn light_reach(self) -> f32 {
+        match self {
+            Quality::Low => 140.0,
+            Quality::Medium => 220.0,
+            Quality::High => 320.0,
+        }
+    }
+    /// Neon's glow: the blurred bloom passes (High), else a cheap halo
+    /// sprite around each glowing part (one instanced draw, WebGL2-safe).
+    pub fn bloom(self) -> bool {
+        self == Quality::High
+    }
     pub fn msaa(self) -> bool {
         self >= Quality::Medium
     }
@@ -109,6 +144,46 @@ impl Quality {
             Quality::Low => 1.0,
             Quality::Medium => 1.5,
             Quality::High => 2.0,
+        }
+    }
+    /// Parts whose bounding sphere covers less than this radius on screen (CSS
+    /// pixels) aren't drawn: distance LOD by screen size, not by count, so a far
+    /// bolt goes and a far building stays.
+    pub fn lod_pixels(self) -> f32 {
+        match self {
+            Quality::Low => 1.25,
+            Quality::Medium => 0.8,
+            Quality::High => 0.5,
+        }
+    }
+    /// Balls and cylinders smaller than this on screen (radius, CSS pixels) are
+    /// drawn with fewer facets.
+    pub fn low_poly_pixels(self) -> f32 {
+        match self {
+            Quality::Low => 48.0,
+            Quality::Medium => 28.0,
+            Quality::High => 16.0,
+        }
+    }
+    /// The parts a view asks its stream for at most (`scene.subscribe`'s
+    /// `max_parts`): the screen-size LOD keeps a big place cheap to draw, so
+    /// this only bounds memory and the stream's work. Low keeps the stream's
+    /// old cap (6000): every frame still walks every part the scene holds, and
+    /// Low is the slow device's tier.
+    pub fn part_budget(self) -> u32 {
+        match self {
+            Quality::Low => 6_000,
+            Quality::Medium => 24_000,
+            Quality::High => 40_000,
+        }
+    }
+    /// How much of the in-world GUIs a frame draws: the nearest GUIs, the
+    /// quads (boxes, outlines, glyphs) in all, and whether text outlines are drawn.
+    pub fn gui_budget(self) -> gui::Budget {
+        match self {
+            Quality::Low => gui::Budget { guis: 24, quads: 3_000, strokes: false },
+            Quality::Medium => gui::Budget { guis: 64, quads: 10_000, strokes: true },
+            Quality::High => gui::Budget { guis: 128, quads: 20_000, strokes: true },
         }
     }
     pub fn lower(self) -> Option<Quality> {
@@ -176,16 +251,48 @@ pub struct Stats {
     pub drawn: u32,
     pub meshes: u32,
     pub meshes_missing: u32,
+    /// Images on the GPU, and those the scene draws with that are still coming.
+    pub images: u32,
+    pub images_missing: u32,
+    /// GPU bytes of mesh assets and of images.
+    pub mesh_bytes: u64,
+    pub image_bytes: u64,
     pub moving: u32,
     pub draw_calls: u32,
     pub triangles: u64,
+    /// The CPU time of the last frame's draw list (`SceneView::build`), ms, smoothed.
+    pub build_ms: f64,
+    /// How long the GPU took with the last frames (submit to done), ms, smoothed;
+    /// 0 where the backend can't tell (WebGL2, whose fences only report at the next frame).
+    pub gpu_ms: f64,
+    /// Parts the last frame left out (outside the view, too small on screen), drew with
+    /// fewer facets, and drew into the shadow map.
+    pub culled: u32,
+    pub lod_dropped: u32,
+    pub low_poly: u32,
+    pub shadow_casters: u32,
+    /// Instance bytes the last frame uploaded (only what changed).
+    pub uploaded: u64,
     pub backend: String,
     pub adapter: String,
     pub quality: String,
     pub msaa: u32,
     pub shadow_map: u32,
+    /// Local lights in the scene, and drawn this frame (the quality's budget).
+    pub lights: u32,
+    pub lights_drawn: u32,
     pub width: u32,
     pub height: u32,
+    /// Terrain blocks held, regions meshed, and regions in range still to mesh.
+    pub terrain_blocks: u32,
+    pub terrain_regions: u32,
+    pub terrain_waiting: u32,
+    /// Effects drawn: emitters running, particles, beams, trails.
+    pub effects: effects::EffectStats,
+    /// In-world GUIs the scene has, drawn in the last frame, and their quads.
+    pub guis: u32,
+    pub guis_drawn: u32,
+    pub gui_quads: u32,
 }
 
 const SELECTION_RGBA: [u8; 4] = [25, 153, 255, 255];
@@ -196,10 +303,16 @@ pub struct SceneView {
     pub scene: format::Scene,
     pub interp: interp::Interp,
     pub camera: camera::Camera,
-    mesh_info: HashMap<u64, MeshInfo>,
-    failed: HashSet<u64>,
+    mesh_info: FastMap<u64, MeshInfo>,
+    failed: FastSet<u64>,
+    /// Mesh assets that have simplified triangles for parts small on screen
+    /// (`meshes::simplify`, drawn as `MeshKey::AssetLow`).
+    lods: FastSet<u64>,
+    /// Images the view has (width, height as uploaded) and those it gave up on.
+    image_info: HashMap<u64, (u32, u32)>,
+    image_failed: HashSet<u64>,
     /// When each mesh arrived (the view's clock, ms): it fades in from there.
-    arrived: HashMap<u64, f64>,
+    arrived: FastMap<u64, f64>,
     selected: Option<String>,
     selected_part: Option<u32>,
     last_now: Option<f64>,
@@ -209,12 +322,29 @@ pub struct SceneView {
     /// The frame being drawn.
     pub list: DrawList,
     picks: Vec<picking::Target>,
-    buckets: BTreeMap<(bool, MeshKey), Vec<Instance>>,
-    blend: Vec<(f32, u32, MeshKey, bool, Instance)>,
+    /// Opaque instances by (moving, two-sided, mesh): still parts first, so a
+    /// frame where only characters move leaves the start of the instance
+    /// buffer as it was (and the renderer uploads only what changed). Each
+    /// with how far it is (its sphere's near side) and its id: drawn near to
+    /// far, so the depth test skips the shading of what is hidden.
+    /// Keyed by their textures too (`TexSet::NONE`: the untextured pipelines).
+    buckets: FastMap<(bool, bool, MeshKey, TexSet), Vec<(f32, u32, Instance)>>,
+    blend: Vec<(f32, u32, MeshKey, bool, TexSet, Instance)>,
+    /// The sun's shadow casters inside the shadow map's box, by mesh.
+    shadow_buckets: FastMap<MeshKey, Vec<Instance>>,
+    /// What the quarter-size glow image draws: what glows, and the parts big
+    /// enough there to hide it.
+    glow_buckets: FastMap<(bool, MeshKey), Vec<Instance>>,
+    /// The bucket keys of the frame being built, in draw order.
+    keys: Vec<(bool, bool, MeshKey, TexSet)>,
     /// Canvas size in CSS pixels (picking and labels).
     pub viewport: (f32, f32),
     /// The driven character, predicted (`predict.rs`).
     pub predictor: predict::Predictor,
+    /// The local lights the shaders draw this frame (`lights::select`).
+    pub lights: lights::LightUniforms,
+    placed: Vec<lights::Placed>,
+    halos: Vec<(f32, Instance)>,
     /// What the predictor drew this frame (None: the stream's pose).
     predicted: Option<predict::Root>,
     /// Character parts -> the part each hangs from (by the rig's names), and each
@@ -223,15 +353,23 @@ pub struct SceneView {
     members: HashMap<u32, Vec<u32>>,
     rig_dirty: bool,
     /// Character parts' poses at the draw time (limbs follow their parents), this frame.
-    drawn: HashMap<u32, format::Pose>,
+    drawn: FastMap<u32, format::Pose>,
     /// The local character's root part id the predictor follows.
     predicted_root: u32,
     /// Don't draw the local character (the camera is inside its head: first person).
     pub hide_local: bool,
+    /// The highest material detail level the device gets (`materials::backend_cap`).
+    pub material_cap: u8,
     /// Where the local root was drawn when the page set the external pose: the pose
     /// moves with the character from there, so a camera worked out from the last
     /// frame's root doesn't trail the character by a frame.
     external_anchor: Option<Vec3>,
+    /// Smooth terrain's meshes (`terrain.rs`).
+    pub terrain: terrain::TerrainView,
+    /// Particle emitters, beams and trails, simulated here.
+    pub effects: effects::Effects,
+    /// TextScaled sizes of the GUIs' text, worked out once per box.
+    gui_text: gui::ScaledCache,
 }
 
 impl Default for SceneView {
@@ -240,9 +378,12 @@ impl Default for SceneView {
             scene: format::Scene::new(),
             interp: interp::Interp::new(),
             camera: camera::Camera::new(),
-            mesh_info: HashMap::new(),
-            failed: HashSet::new(),
-            arrived: HashMap::new(),
+            mesh_info: FastMap::default(),
+            failed: FastSet::default(),
+            lods: FastSet::default(),
+            image_info: HashMap::new(),
+            image_failed: HashSet::new(),
+            arrived: FastMap::default(),
             selected: None,
             selected_part: None,
             last_now: None,
@@ -251,18 +392,28 @@ impl Default for SceneView {
             prev_more: false,
             list: DrawList::default(),
             picks: Vec::new(),
-            buckets: BTreeMap::new(),
+            buckets: FastMap::default(),
             blend: Vec::new(),
+            shadow_buckets: FastMap::default(),
+            glow_buckets: FastMap::default(),
+            keys: Vec::new(),
             viewport: (1280.0, 720.0),
             predictor: predict::Predictor::new(),
+            lights: lights::LightUniforms::default(),
+            placed: Vec::new(),
+            halos: Vec::new(),
             predicted: None,
             rig: HashMap::new(),
             members: HashMap::new(),
             rig_dirty: false,
-            drawn: HashMap::new(),
+            drawn: FastMap::default(),
             predicted_root: 0,
             hide_local: false,
+            material_cap: materials::detail::FULL,
             external_anchor: None,
+            terrain: terrain::TerrainView::new(),
+            effects: effects::Effects::new(),
+            gui_text: gui::ScaledCache::default(),
         }
     }
 }
@@ -314,6 +465,120 @@ fn is_body(name: &str) -> bool {
     name == "HumanoidRootPart" || name == "Head" || rig_parent(name).is_some()
 }
 
+/// What a character's part wears, by its name: R6's plain-box body parts
+/// (drawn as template boxes), R15's meshes (their own texture coordinates
+/// point into the template), and the head (its face).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyRole {
+    /// R6 Torso: pants, shirt, T-shirt.
+    R6Torso,
+    R6RightArm,
+    R6LeftArm,
+    R6RightLeg,
+    R6LeftLeg,
+    /// R15 UpperTorso: pants, shirt, T-shirt; LowerTorso: pants, shirt.
+    UpperTorso,
+    LowerTorso,
+    /// R15 arm pieces (shirt) and leg pieces (pants).
+    Arm,
+    Leg,
+    Head,
+}
+
+pub fn body_role(name: &str) -> Option<BodyRole> {
+    Some(match name {
+        "Torso" => BodyRole::R6Torso,
+        "Right Arm" => BodyRole::R6RightArm,
+        "Left Arm" => BodyRole::R6LeftArm,
+        "Right Leg" => BodyRole::R6RightLeg,
+        "Left Leg" => BodyRole::R6LeftLeg,
+        "UpperTorso" => BodyRole::UpperTorso,
+        "LowerTorso" => BodyRole::LowerTorso,
+        "LeftUpperArm" | "LeftLowerArm" | "LeftHand" | "RightUpperArm" | "RightLowerArm" | "RightHand" => BodyRole::Arm,
+        "LeftUpperLeg" | "LeftLowerLeg" | "LeftFoot" | "RightUpperLeg" | "RightLowerLeg" | "RightFoot" => BodyRole::Leg,
+        "Head" => BodyRole::Head,
+        _ => return None,
+    })
+}
+
+/// The images one part is drawn with, of those the view has (`has`), and
+/// the mesh it is drawn with then (R6 body boxes become template boxes);
+/// `flags` gets the base texture's mode. Nothing it can't draw is named:
+/// a missing or failed image leaves the part as it was.
+#[allow(clippy::too_many_arguments)]
+pub fn textures_of(
+    name: &str,
+    character: bool,
+    mesh: Option<&format::MeshRef>,
+    key: MeshKey,
+    uvs: bool,
+    look: Option<&format::CharLook>,
+    has: impl Fn(u64) -> bool,
+    flags: &mut u8,
+) -> (TexSet, MeshKey) {
+    let mut set = TexSet::NONE;
+    let mut key_out = key;
+    let have = |id: u64| if id != 0 && has(id) { id } else { 0 };
+    if let Some(m) = mesh {
+        let base = have(m.texture);
+        if base != 0 && matches!(key, MeshKey::Asset(_)) && uvs {
+            set.base = base;
+            match m.kind {
+                format::MeshKind::SpecialMesh => *flags |= flags::TEX_MULTIPLY,
+                format::MeshKind::MeshPart if m.mesh_type & format::mesh_part::ALPHA_CUTOUT != 0 => *flags |= flags::TEX_CUTOUT,
+                _ => {}
+            }
+        }
+    }
+    let (Some(look), true) = (look, character) else { return (set, key_out) };
+    let Some(role) = body_role(name) else { return (set, key_out) };
+    let (shirt, pants, graphic) = (have(look.shirt), have(look.pants), have(look.graphic));
+    let r6 = |k: MeshKey, wanted: bool, key_out: &mut MeshKey| {
+        // R6 body parts are plain boxes: drawn as boxes that carry the template.
+        let plain = key == MeshKey::Block && mesh.is_none_or(|m| m.kind == format::MeshKind::BlockMesh);
+        if plain && wanted {
+            *key_out = k;
+            true
+        } else {
+            false
+        }
+    };
+    let mesh_uvs = matches!(key, MeshKey::Asset(_)) && uvs;
+    match role {
+        BodyRole::R6Torso => {
+            if r6(MeshKey::R6Torso, shirt | pants | graphic != 0, &mut key_out) {
+                (set.pants, set.shirt, set.graphic) = (pants, shirt, graphic);
+            }
+        }
+        BodyRole::R6RightArm | BodyRole::R6LeftArm => {
+            let k = if role == BodyRole::R6RightArm { MeshKey::R6RightLimb } else { MeshKey::R6LeftLimb };
+            if r6(k, shirt != 0, &mut key_out) {
+                set.shirt = shirt;
+            }
+        }
+        BodyRole::R6RightLeg | BodyRole::R6LeftLeg => {
+            let k = if role == BodyRole::R6RightLeg { MeshKey::R6RightLimb } else { MeshKey::R6LeftLimb };
+            if r6(k, pants != 0, &mut key_out) {
+                set.pants = pants;
+            }
+        }
+        BodyRole::UpperTorso if mesh_uvs => (set.pants, set.shirt, set.graphic) = (pants, shirt, graphic),
+        BodyRole::LowerTorso if mesh_uvs => (set.pants, set.shirt) = (pants, shirt),
+        BodyRole::Arm if mesh_uvs => set.shirt = shirt,
+        BodyRole::Leg if mesh_uvs => set.pants = pants,
+        BodyRole::Head => {
+            // The face, on the front of the head's box (a classic head, a head mesh).
+            let shown = look.face_transparency < 250;
+            let head_shape = matches!(key, MeshKey::Head | MeshKey::Asset(_) | MeshKey::Block | MeshKey::Ball);
+            if shown && head_shape {
+                set.face = have(look.face);
+            }
+        }
+        _ => {}
+    }
+    (set, key_out)
+}
+
 impl SceneView {
     pub fn new() -> SceneView {
         SceneView::default()
@@ -335,6 +600,7 @@ impl SceneView {
             self.rig.clear();
             self.members.clear();
             self.drawn.clear();
+            self.terrain.clear();
         }
         // The worker's clock, when the frame carries it (it comes first).
         let clock = frame.records.iter().find_map(|r| match r {
@@ -359,6 +625,7 @@ impl SceneView {
                     self.rig_dirty = true;
                 }
                 Record::Character { .. } | Record::CharacterDel { .. } => self.rig_dirty = true,
+                Record::TerrainBlock { key, .. } | Record::TerrainDel { key } => self.terrain.block_changed(*key),
                 Record::PartPose { id, pose } if !reset => {
                     if let Some(p) = self.scene.parts.get(id) {
                         if p.group != 0 {
@@ -417,7 +684,11 @@ impl SceneView {
                 let pos = Vec3::from(p.pose.position);
                 let yaw = camera::yaw_of(quat(p.pose.rotation));
                 let picks = &self.picks;
-                let world = |o: Vec3, d: Vec3, max: f32| picking::clearance(&picking::Ray { origin: o, dir: d }, picks.iter()).filter(|h| *h <= max);
+                let (terrain, ground) = (&self.terrain, &self.scene.terrain);
+                let world = |o: Vec3, d: Vec3, max: f32| {
+                    let part = picking::clearance(&picking::Ray { origin: o, dir: d }, picks.iter());
+                    nearer(part, terrain.raycast(ground, o, d, max)).filter(|h| *h <= max)
+                };
                 self.predictor.server_sample(t, pos, yaw, &world);
             }
         } else if self.predicted_root != 0 {
@@ -458,6 +729,16 @@ impl SceneView {
 
     pub fn forget_mesh(&mut self, id: u64) {
         self.mesh_info.remove(&id);
+        self.lods.remove(&id);
+    }
+
+    /// Mesh asset `id` has simplified triangles: parts small on screen draw them.
+    pub fn set_mesh_lod(&mut self, id: u64, has: bool) {
+        if has {
+            self.lods.insert(id);
+        } else {
+            self.lods.remove(&id);
+        }
     }
 
     /// Mesh asset ids the scene's parts draw with (MeshParts, FileMeshes).
@@ -519,6 +800,94 @@ impl SceneView {
 
     pub fn loaded_meshes(&self) -> usize {
         self.mesh_info.len()
+    }
+
+    /// An image arrived (its size as uploaded).
+    pub fn add_image_info(&mut self, id: u64, width: u32, height: u32) {
+        self.image_info.insert(id, (width, height));
+        self.image_failed.remove(&id);
+    }
+
+    /// The worker (or the browser) couldn't give this image: draw without it.
+    pub fn image_failed(&mut self, id: u64) {
+        if !self.image_info.contains_key(&id) {
+            self.image_failed.insert(id);
+        }
+    }
+
+    pub fn forget_image(&mut self, id: u64) {
+        self.image_info.remove(&id);
+    }
+
+    pub fn has_image(&self, id: u64) -> bool {
+        self.image_info.contains_key(&id)
+    }
+
+    pub fn image_has_failed(&self, id: u64) -> bool {
+        self.image_failed.contains(&id)
+    }
+
+    pub fn loaded_images(&self) -> usize {
+        self.image_info.len()
+    }
+
+    /// Each image the scene draws with and the squared distance from the
+    /// camera of the nearest part that uses it: mesh textures, and what the
+    /// characters in view wear.
+    fn image_uses(&self) -> HashMap<u64, f32> {
+        let eye = self.camera.eye;
+        let mut uses: HashMap<u64, f32> = HashMap::new();
+        let mut near_char: HashMap<u32, f32> = HashMap::new();
+        for p in self.scene.parts.values() {
+            let d = eye.distance_squared(Vec3::from(p.pose.position));
+            if let Some(m) = p.mesh {
+                if m.texture != 0 && (m.kind == format::MeshKind::MeshPart || (m.kind == format::MeshKind::SpecialMesh && m.mesh_type == 5)) {
+                    uses.entry(m.texture).and_modify(|e| *e = e.min(d)).or_insert(d);
+                }
+            }
+            if p.group != 0 {
+                near_char.entry(p.group).and_modify(|e| *e = e.min(d)).or_insert(d);
+            }
+        }
+        for (group, d) in near_char {
+            if let Some(look) = self.scene.looks.get(&group) {
+                for id in look.images() {
+                    uses.entry(id).and_modify(|e| *e = e.min(d)).or_insert(d);
+                }
+            }
+        }
+        uses
+    }
+
+    /// Image ids the scene draws with (each once).
+    pub fn needed_images(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.image_uses().into_keys().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Images the scene needs that the view neither has nor gave up on,
+    /// nearest the camera first.
+    pub fn missing_images(&self) -> Vec<u64> {
+        let mut ids: Vec<(f32, u64)> = self.image_uses().into_iter().filter(|(id, _)| !self.image_info.contains_key(id) && !self.image_failed.contains(id)).map(|(id, d)| (d, id)).collect();
+        ids.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Of the images the scene draws with: had, failed, still coming.
+    pub fn image_progress(&self) -> MeshProgress {
+        let mut p = MeshProgress::default();
+        for id in self.needed_images() {
+            p.needed += 1;
+            if self.image_info.contains_key(&id) {
+                p.ready += 1;
+            } else if self.image_failed.contains(&id) {
+                p.failed += 1;
+            } else {
+                p.missing += 1;
+            }
+        }
+        p
     }
 
     /// Selects the part whose explorer id is `instance` (or nothing).
@@ -613,7 +982,11 @@ impl SceneView {
                 let stream = self.interp.pose(p.id, t).unwrap_or(p.pose);
                 let centre = Vec3::from(stream.position);
                 let near: Vec<&picking::Target> = self.picks.iter().filter(|k| k.solid && (k.centre - centre).length() < 48.0 + k.half.length()).collect();
-                let world = |o: Vec3, d: Vec3, max: f32| picking::clearance(&picking::Ray { origin: o, dir: d }, near.iter().copied()).filter(|h| *h <= max);
+                let (terrain, ground) = (&self.terrain, &self.scene.terrain);
+                let world = |o: Vec3, d: Vec3, max: f32| {
+                    let part = picking::clearance(&picking::Ray { origin: o, dir: d }, near.iter().copied());
+                    nearer(part, terrain.raycast(ground, o, d, max)).filter(|h| *h <= max)
+                };
                 let root = self.predictor.step(now, Some((centre, camera::yaw_of(quat(stream.rotation)))), &world);
                 if let Some(r) = root {
                     self.drawn.insert(p.id, format::Pose { position: r.position.to_array(), rotation: self.predictor.rotation().to_array() });
@@ -745,7 +1118,7 @@ impl SceneView {
             return;
         }
         let ray = picking::Ray { origin: target, dir: along / dist };
-        if let Some(hit) = picking::clearance(&ray, &self.picks) {
+        if let Some(hit) = nearer(picking::clearance(&ray, &self.picks), self.terrain.raycast(&self.scene.terrain, ray.origin, ray.dir, dist)) {
             if hit < dist {
                 self.camera.eye = target + ray.dir * (hit - 0.4).max(0.5);
             }
@@ -758,23 +1131,48 @@ impl SceneView {
     }
 
     /// Builds the draw list and the frame's uniforms.
+    ///
+    /// Every part is a pick target (clicks, the camera's walls and the
+    /// prediction see the whole scene), but only what the frame needs is
+    /// drawn (`cull.rs`): parts in the camera's view and big enough on screen
+    /// for `quality`, round shapes with fewer facets when small, the sun's
+    /// shadow casters inside the shadow map's box, and on high quality a glow
+    /// image of what glows and what hides it.
     pub fn build(&mut self, quality: Quality, encode_srgb: bool) -> Uniforms {
         let env = lighting::environment(&self.scene.lighting, &self.scene.atmosphere, &self.scene.sky);
         let eye = self.camera.eye;
         let t = self.draw_time;
         let hidden_group = if self.hide_local { self.scene.local_character().map(|c| c.id) } else { None };
         let clock = self.last_now.unwrap_or(0.0);
-        let SceneView { scene, interp, mesh_info, failed, arrived, list, picks, buckets, blend, selected_part, drawn, .. } = self;
+        self.terrain.step(&self.scene.terrain, eye, quality);
+        let view_proj = self.camera.view_projection();
+        let shadows_on = env.shadows && quality.shadow_size() > 0;
+        let reach = quality.shadow_reach();
+        let light = if shadows_on { shadows::light_matrix(self.camera.focus_point(), env.light_dir, reach, quality.shadow_size()) } else { Mat4::IDENTITY };
+        let texel = shadows::texel_studs(reach.max(1.0), quality.shadow_size().max(1));
+        let cull = cull::Cull::new(view_proj, eye, self.camera.fov_y, self.viewport.1, quality.lod_pixels(), quality.low_poly_pixels(), shadows_on.then_some((light, texel)));
+        let glow_pass = quality.bloom();
+        let material_detail = materials::quality_level(quality).min(self.material_cap);
+        let SceneView { scene, interp, mesh_info, failed, lods, arrived, list, picks, buckets, blend, shadow_buckets, glow_buckets, keys, selected_part, drawn, terrain, placed, halos, effects, image_info, .. } = self;
         list.clear();
         picks.clear();
         blend.clear();
+        placed.clear();
+        halos.clear();
+        let bloom = quality.bloom();
         for b in buckets.values_mut() {
             b.clear();
         }
-        let mut ids: Vec<u32> = scene.parts.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            let p = &scene.parts[&id];
+        for b in glow_buckets.values_mut().chain(shadow_buckets.values_mut()) {
+            b.clear();
+        }
+        let mut glowing = false;
+        // In the map's own order: a walk through memory, where looking each id up
+        // in turn was a cache miss per part (a third of the frame at 20 000 parts).
+        // The draw order doesn't depend on it: batches go by mesh, near to far.
+        let nobody_moves = drawn.is_empty() && interp.moving() == 0;
+        for p in scene.parts.values() {
+            let id = p.id;
             let mut opacity = 1.0 - p.look.transparency as f32 / 255.0;
             let mat = materials::material(p.look.material);
             if opacity < 0.015 && mat.class != materials::class::FORCEFIELD {
@@ -783,7 +1181,11 @@ impl SceneView {
             if hidden_group.is_some_and(|g| g != 0 && p.group == g) {
                 continue;
             }
-            let pose = drawn.get(&id).copied().or_else(|| interp.pose(id, t)).unwrap_or(p.pose);
+            let tracked = if nobody_moves { None } else { drawn.get(&id).copied().or_else(|| interp.pose(id, t)) };
+            let (pose, moving) = match tracked {
+                Some(pose) => (pose, true),
+                None => (p.pose, false),
+            };
             let mut geo = meshes::geometry(&p.look, p.mesh.as_ref(), |mid| mesh_info.get(&mid).copied());
             // Shadows only from what is really there.
             let mut ghost = false;
@@ -818,72 +1220,207 @@ impl SceneView {
             }
             let tint = |c: u8, k: f32| (c as f32 * k).round().clamp(0.0, 255.0) as u8;
             let truss = p.look.shape == Shape::Truss && geo.key == MeshKey::Block;
+            let character = p.look.flags & part_flags::CHARACTER != 0;
+            let selected = *selected_part == Some(id);
             let mut fl = 0u8;
-            if *selected_part == Some(id) {
+            if selected {
                 fl |= flags::SELECTED;
             }
             if !ghost && p.look.flags & part_flags::CAST_SHADOW != 0 && materials::shadows(&mat, opacity) {
                 fl |= flags::CAST_SHADOW;
             }
-            if p.look.flags & part_flags::CHARACTER != 0 {
+            if character {
                 fl |= flags::CHARACTER;
             }
             if truss {
                 fl |= flags::TRUSS;
             }
+            // Its images (a mesh's texture, what a character wears), of those the view has.
+            let mut tex = TexSet::NONE;
+            if geo.key != MeshKey::Rounded {
+                let uvs = matches!(geo.key, MeshKey::Asset(mid) if mesh_info.get(&mid).is_some_and(|i| i.uvs));
+                let character = character && p.group != 0;
+                let look = scene.looks.get(&p.group);
+                let (set, key) = textures_of(&p.name, character, p.mesh.as_ref(), geo.key, uvs, look, |id| image_info.contains_key(&id), &mut fl);
+                tex = set;
+                geo.key = key;
+            }
+            // A SpecialMesh's texture replaces the part's colour (VertexColor tints it).
+            let base = if fl & flags::TEX_MULTIPLY != 0 { [255u8; 3] } else { p.look.color };
+            let origin = Vec3::from(pose.position);
+            let rotation = quat(pose.rotation);
+            picks.push(picking::Target {
+                id,
+                centre: origin,
+                rotation,
+                half: Vec3::from(p.look.size) * 0.5,
+                ball: geo.key == MeshKey::Ball && p.look.shape == Shape::Ball,
+                solid: !ghost && opacity >= 0.5 && !character && mat.class != materials::class::FORCEFIELD,
+            });
+            if selected {
+                selection_box(&mut list.lines, origin, rotation, Vec3::from(p.look.size) * 0.5 + Vec3::splat(0.06));
+            }
+            // What the frame needs of it: in view and big enough, in the sun's box.
+            let info = match geo.key {
+                MeshKey::Asset(mid) => mesh_info.get(&mid).copied(),
+                _ => None,
+            };
+            let (lo, hi) = geo.local_bounds(info);
+            let (centre, radius) = cull::bounds(origin, rotation, lo, hi);
+            let verdict = cull.part(centre, radius, character || selected);
+            let blended = materials::blended(&mat, opacity);
+            let casts = !blended && fl & flags::CAST_SHADOW != 0 && verdict.in_light;
+            if !verdict.visible {
+                if verdict.off_screen {
+                    list.culled += 1;
+                } else {
+                    list.lod_dropped += 1;
+                }
+                if !casts {
+                    continue;
+                }
+            }
+            let low_key = match geo.key {
+                MeshKey::Asset(mid) if lods.contains(&mid) => MeshKey::AssetLow(mid),
+                k => k.low_poly(),
+            };
+            // A simplified mesh asset loses more than a low-facet ball: it waits
+            // until the part is half as big on screen.
+            let low = match low_key {
+                MeshKey::AssetLow(_) => verdict.pixels < cull.low_poly_pixels * ASSET_LOD_SCALE,
+                _ => verdict.low_poly,
+            };
+            let key = if low { low_key } else { geo.key };
+            if key != geo.key && verdict.visible {
+                list.low_poly += 1;
+            }
+            // The shadow map has its own scale: a part off screen but near the
+            // camera keeps its full shape there.
+            let shadow_key = if cull.shadow_low_poly(if matches!(low_key, MeshKey::AssetLow(_)) { radius / ASSET_LOD_SCALE } else { radius }) { low_key } else { geo.key };
             let inst = Instance {
                 rotation: pose.rotation,
                 origin: pose.position,
                 scale: geo.scale.to_array(),
                 offset: geo.offset.to_array(),
-                color: [tint(p.look.color[0], geo.tint.x), tint(p.look.color[1], geo.tint.y), tint(p.look.color[2], geo.tint.z), (opacity * 255.0).round() as u8],
+                color: [tint(base[0], geo.tint.x), tint(base[1], geo.tint.y), tint(base[2], geo.tint.z), (opacity * 255.0).round() as u8],
                 params: [mat.class, p.look.reflectance, fl, mat.pattern],
             };
-            let two_sided = geo.two_sided || truss;
-            if !materials::blended(&mat, opacity) && (mat.class == materials::class::NEON || mat.pattern == materials::pattern::LAVA) {
-                list.glowing = true;
+            if casts {
+                shadow_buckets.entry(shadow_key).or_default().push(inst);
             }
-            if materials::blended(&mat, opacity) {
-                blend.push((eye.distance_squared(Vec3::from(pose.position)), id, geo.key, two_sided, inst));
-            } else {
-                buckets.entry((two_sided, geo.key)).or_default().push(inst);
-            }
-            picks.push(picking::Target {
-                id,
-                centre: Vec3::from(pose.position),
-                rotation: quat(pose.rotation),
-                half: Vec3::from(p.look.size) * 0.5,
-                ball: geo.key == MeshKey::Ball && p.look.shape == Shape::Ball,
-                solid: !ghost && opacity >= 0.5 && p.look.flags & part_flags::CHARACTER == 0 && mat.class != materials::class::FORCEFIELD,
-            });
-            if *selected_part == Some(id) {
-                selection_box(&mut list.lines, Vec3::from(pose.position), quat(pose.rotation), Vec3::from(p.look.size) * 0.5 + Vec3::splat(0.06));
-            }
-        }
-        for ((two_sided, key), insts) in buckets.iter() {
-            if insts.is_empty() {
+            if !verdict.visible {
                 continue;
             }
-            let start = list.instances.len() as u32;
-            list.instances.extend_from_slice(insts);
-            list.opaque.push(Batch { key: *key, two_sided: *two_sided, start, count: insts.len() as u32 });
+            let two_sided = geo.two_sided || truss;
+            if blended {
+                blend.push((eye.distance_squared(origin), id, key, two_sided, tex, inst));
+                continue;
+            }
+            let near = ((centre - eye).length() - radius).max(0.0);
+            buckets.entry((moving, two_sided, key, tex)).or_default().push((near, id, inst));
+            if !bloom && mat.class == materials::class::NEON && !ghost {
+                // Below High: a halo sprite around the part's box.
+                glowing = true;
+                let half = Vec3::from(p.look.size) * 0.5;
+                let ball = if p.look.shape == Shape::Ball && geo.key == MeshKey::Ball { 1.0 } else { 0.0 };
+                let halo = Instance { scale: half.to_array(), offset: [ball, 0.0, 0.0], ..inst };
+                halos.push((eye.distance_squared(origin), halo));
+            }
+            if glow_pass {
+                let glows = mat.class == materials::class::NEON || mat.pattern == materials::pattern::LAVA;
+                glowing |= glows;
+                // The glow image is a quarter of the frame's size: what is smaller than
+                // a pixel there neither glows visibly nor hides a glow.
+                if glows || verdict.pixels >= GLOW_OCCLUDER_PIXELS {
+                    glow_buckets.entry((two_sided, key)).or_default().push(inst);
+                }
+            }
         }
-        buckets.retain(|_, v| !v.is_empty());
+        // Terrain: opaque by material, water with the see-through parts. Its
+        // regions cast shadows and, on high, hide the glow like any big part.
+        terrain.draw(&scene.terrain.look, eye, view_proj, quality, |key, inst, blended, d2| {
+            if blended {
+                blend.push((d2, u32::MAX, key, true, TexSet::NONE, inst));
+                return;
+            }
+            if inst.params[3] == materials::pattern::LAVA {
+                glowing = true;
+            }
+            if shadows_on {
+                shadow_buckets.entry(key).or_default().push(inst);
+            }
+            buckets.entry((false, false, key, TexSet::NONE)).or_default().push((d2.max(0.0).sqrt(), u32::MAX, inst));
+            if glow_pass {
+                glow_buckets.entry((false, key)).or_default().push(inst);
+            }
+        });
+        list.glowing = glowing;
+        keys.clear();
+        keys.extend(buckets.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| *k));
+        keys.sort_unstable();
+        for k in keys.iter() {
+            let (_, two_sided, key, tex) = k;
+            let insts = buckets.get_mut(k).expect("a bucket key");
+            insts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let start = list.instances.len() as u32;
+            list.instances.extend(insts.iter().map(|e| e.2));
+            list.opaque.push(Batch { key: *key, two_sided: *two_sided, tex: *tex, start, count: insts.len() as u32 });
+        }
         // Transparent parts: far to near.
         blend.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (_, _, key, two_sided, inst) in blend.iter() {
+        for (_, _, key, two_sided, tex, inst) in blend.iter() {
             match list.blended.last_mut() {
-                Some(b) if b.key == *key && b.two_sided == *two_sided => b.count += 1,
-                _ => list.blended.push(Batch { key: *key, two_sided: *two_sided, start: list.instances.len() as u32, count: 1 }),
+                Some(b) if b.key == *key && b.two_sided == *two_sided && b.tex == *tex => b.count += 1,
+                _ => list.blended.push(Batch { key: *key, two_sided: *two_sided, tex: *tex, start: list.instances.len() as u32, count: 1 }),
             }
             list.instances.push(*inst);
         }
+        for (key, insts) in shadow_buckets.iter() {
+            push_batches(&mut list.instances, &mut list.shadow, *key, false, insts);
+        }
+        if glowing {
+            for ((two_sided, key), insts) in glow_buckets.iter() {
+                push_batches(&mut list.instances, &mut list.glow, *key, *two_sided, insts);
+            }
+        }
+        // Batches in key order, whatever order the map gave the parts in (shadow
+        // and glow batches each sort by the key their instances run in).
+        list.shadow.sort_by_key(|b| b.key);
+        list.glow.sort_by_key(|b| (b.two_sided, b.key));
+        buckets.retain(|_, v| !v.is_empty());
+        shadow_buckets.retain(|_, v| !v.is_empty());
+        glow_buckets.retain(|_, v| !v.is_empty());
+        // Effects: simulated to the view's clock around the parts as drawn.
+        let pose_of = |id: u32| drawn.get(&id).copied().or_else(|| interp.pose(id, t)).or_else(|| scene.parts.get(&id).map(|p| p.pose));
+        effects.frame(scene, &pose_of, clock, eye, quality);
+        std::mem::swap(&mut list.particles, &mut effects.particles);
+        std::mem::swap(&mut list.ribbons, &mut effects.ribbons);
 
-        let view_proj = self.camera.view_projection();
-        let shadows_on = env.shadows && quality.shadow_size() > 0;
-        let reach = quality.shadow_reach();
-        let light = if shadows_on { shadows::light_matrix(self.camera.focus_point(), env.light_dir, reach, quality.shadow_size()) } else { Mat4::IDENTITY };
-        let texel = shadows::texel_studs(reach.max(1.0), quality.shadow_size().max(1));
+        // Neon halos, the nearest first, after every other instance.
+        if !halos.is_empty() {
+            if halos.len() > MAX_HALOS {
+                halos.select_nth_unstable_by(MAX_HALOS, |a, b| a.0.total_cmp(&b.0));
+                halos.truncate(MAX_HALOS);
+            }
+            list.halos = Batch { key: MeshKey::Block, two_sided: true, tex: TexSet::NONE, start: list.instances.len() as u32, count: halos.len() as u32 };
+            list.instances.extend(halos.iter().map(|h| h.1));
+        }
+        // Local lights: placed where their part is drawn, the nearest few kept.
+        for (&id, light) in scene.lights.iter() {
+            let (position, rotation, size) = if light.part != 0 {
+                let Some(p) = scene.parts.get(&light.part) else { continue };
+                let pose = drawn.get(&light.part).copied().or_else(|| interp.pose(light.part, t)).unwrap_or(p.pose);
+                let world = pose_mul(&pose, &light.pose);
+                (Vec3::from(world.position), quat(world.rotation), Vec3::from(p.look.size))
+            } else {
+                (Vec3::from(light.pose.position), quat(light.pose.rotation), Vec3::ZERO)
+            };
+            if let Some(l) = lights::place(id, light, position, rotation, size) {
+                placed.push(l);
+            }
+        }
+        self.lights = lights::select(&mut self.placed, eye, self.camera.look(), view_proj, quality);
+        self.build_guis(quality, &env, hidden_group);
         let seconds = ((self.last_now.unwrap_or(0.0) - self.started.unwrap_or(0.0)) / 1000.0) as f32;
         let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
         Uniforms {
@@ -891,7 +1428,7 @@ impl SceneView {
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
             light_proj: light.to_cols_array_2d(),
             camera: v4(eye, seconds % 3600.0),
-            light_dir: v4(env.light_dir, 0.0),
+            light_dir: v4(env.light_dir, material_detail as f32),
             light_color: v4(env.light_color, if shadows_on { 1.0 } else { 0.0 }),
             ambient: v4(env.ambient, env.env_diffuse),
             outdoor: v4(env.outdoor, env.env_specular),
@@ -906,6 +1443,35 @@ impl SceneView {
         }
     }
 
+    /// The in-world GUIs of the frame (`list.gui`), on the parts the view has.
+    fn build_guis(&mut self, quality: Quality, env: &lighting::Environment, hidden_group: Option<u32>) {
+        let mut list = std::mem::take(&mut self.list.gui);
+        list.clear();
+        if !self.scene.guis.is_empty() {
+            let v = self.camera.view();
+            let right = Vec3::new(v.x_axis.x, v.y_axis.x, v.z_axis.x);
+            let up = Vec3::new(v.x_axis.y, v.y_axis.y, v.z_axis.y);
+            let back = Vec3::new(v.x_axis.z, v.y_axis.z, v.z_axis.z);
+            let view = gui::View { eye: self.camera.eye, right, up, forward: -back, fov_y: self.camera.fov_y, viewport_h: self.viewport.1 };
+            let mut cache = std::mem::take(&mut self.gui_text);
+            let anchor = |id: u32| {
+                let p = self.scene.parts.get(&id)?;
+                if hidden_group.is_some_and(|g| g != 0 && p.group == g) {
+                    return None;
+                }
+                Some(gui::Anchor { pose: self.pose_of(id)?, size: Vec3::from(p.look.size) })
+            };
+            gui::build(&self.scene.guis, anchor, &view, env, &quality.gui_budget(), &mut cache, &mut list);
+            self.gui_text = cache;
+        }
+        self.list.gui = list;
+    }
+
+    /// Image asset ids the scene's GUIs show (ImageLabel.Image), each once.
+    pub fn gui_images(&self) -> Vec<u64> {
+        gui::image_ids(&self.scene.guis)
+    }
+
     /// The explorer id of the part under a point of the canvas (CSS pixels).
     pub fn pick(&self, x: f32, y: f32) -> Option<String> {
         let ray = self.screen_ray(x, y)?;
@@ -918,7 +1484,12 @@ impl SceneView {
     /// camera pass) and the point of the world where it meets it.
     pub fn pick_point(&self, x: f32, y: f32) -> Option<(String, Vec3)> {
         let ray = self.screen_ray(x, y)?;
-        let (id, along) = picking::nearest(&ray, self.picks.iter().filter(|t| t.solid))?;
+        let part = picking::nearest(&ray, self.picks.iter().filter(|t| t.solid));
+        let ground = self.terrain.raycast(&self.scene.terrain, ray.origin, ray.dir, part.map_or(4096.0, |p| p.1));
+        if let Some(along) = ground.filter(|g| part.is_none_or(|p| *g < p.1)) {
+            return Some((String::new(), ray.origin + ray.dir * along));
+        }
+        let (id, along) = part?;
         let part = self.scene.parts.get(&id)?;
         Some((part.instance.clone(), ray.origin + ray.dir * along))
     }
@@ -939,7 +1510,8 @@ impl SceneView {
         if dir == Vec3::ZERO || !origin.is_finite() {
             return None;
         }
-        picking::clearance(&picking::Ray { origin, dir }, self.picks.iter()).filter(|d| *d <= max)
+        let part = picking::clearance(&picking::Ray { origin, dir }, self.picks.iter());
+        nearer(part, self.terrain.raycast(&self.scene.terrain, origin, dir, max)).filter(|d| *d <= max)
     }
 
     /// A world point on the canvas: CSS pixels and whether it is in front of the camera and on
@@ -1004,6 +1576,32 @@ impl SceneView {
     }
 }
 
+/// Mesh assets draw their simplified triangles below this share of the
+/// quality's low-facet size (`Quality::low_poly_pixels`).
+const ASSET_LOD_SCALE: f32 = 0.5;
+
+/// Parts smaller than this on screen (radius, CSS pixels) neither glow visibly
+/// nor hide a glow in the quarter-size glow image.
+const GLOW_OCCLUDER_PIXELS: f32 = 3.0;
+
+/// Appends one batch of `insts` (nothing when empty).
+fn push_batches(instances: &mut Vec<Instance>, batches: &mut Vec<Batch>, key: MeshKey, two_sided: bool, insts: &[Instance]) {
+    if insts.is_empty() {
+        return;
+    }
+    let start = instances.len() as u32;
+    instances.extend_from_slice(insts);
+    batches.push(Batch { key, two_sided, tex: TexSet::NONE, start, count: insts.len() as u32 });
+}
+
+/// The nearer of two hits.
+fn nearer(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn selection_box(lines: &mut Vec<LineVertex>, centre: Vec3, rotation: Quat, half: Vec3) {
     let corner = |sx: f32, sy: f32, sz: f32| centre + rotation * (half * Vec3::new(sx, sy, sz));
     let c = [
@@ -1061,6 +1659,46 @@ pub fn mesh_container(bytes: &[u8]) -> Result<Vec<(u64, &[u8])>, format::Error> 
 
 /// Mesh assets kept on the GPU beyond what the scene uses (LRU by id): 96 MiB.
 const MESH_BUDGET: u64 = 96 * 1024 * 1024;
+/// Images kept on the GPU beyond what the scene uses (LRU by id): 64 MiB
+/// (a 585 x 559 clothing template with its mip levels takes about 1.7 MiB).
+pub const IMAGE_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// The most pixels a side the next image gets with `used` of `budget` taken:
+/// the quality's cap while under half the budget, then a half, a quarter and,
+/// over the budget, 64. Images come nearest first, so what is near gets the
+/// detail and a scene with hundreds of textures (Brookhaven: 170 in view)
+/// stays near the budget instead of passing it many times over.
+pub fn budget_cap(base: u32, used: u64, budget: u64) -> u32 {
+    let floor = 64.min(base);
+    if used >= budget {
+        floor
+    } else if used >= budget / 4 * 3 {
+        (base / 4).max(floor)
+    } else if used >= budget / 2 {
+        (base / 2).max(floor)
+    } else {
+        base
+    }
+}
+
+/// Which of the `held` assets (id, GPU bytes, when last drawn) go so that
+/// `total` comes down to `budget`: those the scene doesn't use (`needed`),
+/// least recently drawn first. What the scene uses stays even over the
+/// budget (it would only come straight back).
+pub fn evictions(held: &[(u64, u64, f64)], total: u64, budget: u64, needed: &HashSet<u64>) -> Vec<u64> {
+    let mut idle: Vec<&(u64, u64, f64)> = held.iter().filter(|(id, _, _)| !needed.contains(id)).collect();
+    idle.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
+    let mut total = total;
+    let mut out = Vec::new();
+    for (id, bytes, _) in idle {
+        if total <= budget {
+            break;
+        }
+        total = total.saturating_sub(*bytes);
+        out.push(*id);
+    }
+    out
+}
 
 /// The whole view: the scene side plus the GPU.
 pub struct Viewer {
@@ -1076,6 +1714,37 @@ pub struct Viewer {
     width: u32,
     height: u32,
     mesh_used: HashMap<u64, f64>,
+    build_ms: f64,
+    /// The newest GPU time (ms, f64 bits; set by the queue's "work done" callback).
+    gpu_done: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    gpu_ms: f64,
+    gpu_waiting: bool,
+    image_used: HashMap<u64, f64>,
+}
+
+/// A clock in ms for the view's own timings (performance.now() in the browser).
+pub fn clock_ms() -> f64 {
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
+    {
+        web_sys::window().and_then(|w| w.performance()).map(|p| p.now()).unwrap_or(0.0)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
+    }
+    #[cfg(all(not(feature = "web"), target_arch = "wasm32"))]
+    {
+        0.0
+    }
+}
+
+fn smooth(old: f64, new: f64, k: f64) -> f64 {
+    if old == 0.0 {
+        new
+    } else {
+        old + (new - old) * k
+    }
 }
 
 impl Viewer {
@@ -1090,8 +1759,11 @@ impl Viewer {
         for key in MeshKey::PRIMITIVES {
             renderer.upload_mesh(&gpu.device, key, &key.primitive().expect("a primitive"));
         }
+        let mut view = SceneView::new();
+        view.material_cap = materials::adapter_cap(gpu.backend, &gpu.adapter_name);
+        renderer.set_detail_cap(&gpu.device, materials::quality_level(quality).min(view.material_cap));
         Viewer {
-            view: SceneView::new(),
+            view,
             gpu,
             renderer,
             quality,
@@ -1103,7 +1775,18 @@ impl Viewer {
             width: 1,
             height: 1,
             mesh_used: HashMap::new(),
+            build_ms: 0.0,
+            gpu_done: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            gpu_ms: 0.0,
+            gpu_waiting: false,
+            image_used: HashMap::new(),
         }
+    }
+
+    /// The parts this view's stream should send at most, for its quality now
+    /// (the page passes it to `scene.subscribe` as `max_parts`).
+    pub fn part_budget(&self) -> u32 {
+        self.quality.part_budget()
     }
 
     pub fn quality(&self) -> Quality {
@@ -1124,6 +1807,7 @@ impl Viewer {
         let samples = if q.msaa() && self.gpu.msaa { 4 } else { 1 };
         self.renderer.set_samples(&self.gpu.device, samples);
         self.renderer.set_shadow_size(&self.gpu.device, q.shadow_size());
+        self.renderer.set_detail_cap(&self.gpu.device, materials::quality_level(q).min(self.view.material_cap));
     }
 
     /// The target's size in pixels and the canvas's in CSS pixels.
@@ -1145,13 +1829,17 @@ impl Viewer {
     /// An RSM1 mesh blob for asset `id`.
     pub fn add_mesh(&mut self, id: u64, bytes: &[u8]) -> Result<(), format::Error> {
         let mesh = format::mesh::decode(bytes)?;
-        let cpu = meshes::from_rsm1(&mesh);
+        let mut cpu = meshes::from_rsm1(&mesh);
         if cpu.vertices.is_empty() || cpu.indices.is_empty() {
             self.view.mesh_failed(id);
             return Ok(());
         }
-        self.renderer.upload_mesh(&self.gpu.device, MeshKey::Asset(id), &cpu);
-        self.view.add_mesh_info(id, MeshInfo::of(&cpu));
+        let info = MeshInfo::of(&cpu);
+        meshes::normalize(&mut cpu, &info);
+        let lod = meshes::simplify(&cpu, meshes::LOD_CELLS);
+        self.renderer.upload_mesh_with_lod(&self.gpu.device, MeshKey::Asset(id), &cpu, &lod);
+        self.view.add_mesh_info(id, info);
+        self.view.set_mesh_lod(id, !lod.is_empty());
         self.mesh_used.insert(id, self.view.now());
         self.evict_meshes();
         Ok(())
@@ -1182,6 +1870,118 @@ impl Viewer {
             }
         }
         Ok(added)
+    }
+
+    /// The most pixels a side an image is uploaded with now (the page may
+    /// scale it down that far before handing it over).
+    pub fn image_cap(&self) -> u32 {
+        let base = textures::cap(self.quality).min(self.gpu.max_texture.max(1));
+        budget_cap(base, self.renderer.image_bytes, IMAGE_BUDGET)
+    }
+
+    /// The most pixels a side the page should decode image `id` at. A Shirt's or Pants'
+    /// template (585 x 559) comes whole: scaling it down before its faces are grown into
+    /// the see-through space between them (`textures::pad_template`) would blend that
+    /// space into every face's edge (a thin line of skin along sleeves and trouser legs);
+    /// `add_image_rgba` scales it to `image_cap` after padding.
+    pub fn image_cap_for(&self, id: u64) -> u32 {
+        let cap = self.image_cap();
+        if self.view.scene.looks.values().any(|l| l.shirt == id || l.pants == id) {
+            cap.max(1024).min(self.gpu.max_texture.max(1))
+        } else {
+            cap
+        }
+    }
+
+    /// An image's straight (not premultiplied) RGBA pixels for asset `id`,
+    /// decoded by the page; scaled down to the cap, uploaded with its mip levels.
+    pub fn add_image_rgba(&mut self, id: u64, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+        if id == 0 {
+            return Err("An image needs its asset id".into());
+        }
+        // A Shirt's or Pants' template: its faces grow into the unused space around them first.
+        let template = self.view.scene.looks.values().any(|l| l.shirt == id || l.pants == id);
+        let padded;
+        let rgba = if template && rgba.len() == width as usize * height as usize * 4 {
+            let mut copy = rgba.to_vec();
+            textures::pad_template(width, height, &mut copy);
+            padded = copy;
+            &padded[..]
+        } else {
+            rgba
+        };
+        // Room first (images the scene no longer draws), then the cap the budget leaves.
+        self.evict_images();
+        let image = match textures::prepare(width, height, rgba, self.image_cap()) {
+            Ok(image) => image,
+            Err(e) => {
+                self.view.image_failed(id);
+                return Err(e);
+            }
+        };
+        self.renderer.upload_image(&self.gpu.device, &self.gpu.queue, id, &image);
+        self.view.add_image_info(id, image.width, image.height);
+        self.image_used.insert(id, self.view.now());
+        self.evict_images();
+        Ok(())
+    }
+
+    /// An image file (PNG or JPEG, Roblox's own bytes) for asset `id`,
+    /// decoded here (native builds; the browser decodes its own).
+    #[cfg(feature = "native")]
+    pub fn add_image(&mut self, id: u64, bytes: &[u8]) -> Result<(), String> {
+        match textures::decode(bytes) {
+            Ok((w, h, rgba)) => self.add_image_rgba(id, w, h, &rgba),
+            Err(e) => {
+                self.view.image_failed(id);
+                Err(e)
+            }
+        }
+    }
+
+    /// Images that came with a frame (a pull's `image`, the RIB1 container),
+    /// decoded here (native builds). Answers how many were added.
+    #[cfg(feature = "native")]
+    pub fn add_images(&mut self, bytes: &[u8]) -> Result<u32, format::Error> {
+        let mut added = 0;
+        for (id, file) in format::image_container(bytes)? {
+            if self.add_image(id, file).is_ok() {
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    /// The worker or the page couldn't give this image: draw without it.
+    pub fn image_failed(&mut self, id: u64) {
+        self.view.image_failed(id);
+    }
+
+    pub fn missing_images(&self) -> Vec<u64> {
+        self.view.missing_images()
+    }
+
+    pub fn image_progress(&self) -> MeshProgress {
+        self.view.image_progress()
+    }
+
+    /// GPU bytes held by images.
+    pub fn image_bytes(&self) -> u64 {
+        self.renderer.image_bytes
+    }
+
+    /// Over budget: drop the images the scene no longer uses, oldest first.
+    fn evict_images(&mut self) {
+        if self.renderer.image_bytes <= IMAGE_BUDGET {
+            return;
+        }
+        let needed: HashSet<u64> = self.view.needed_images().into_iter().collect();
+        let held: Vec<(u64, u64, f64)> = self.renderer.image_sizes().into_iter().map(|(id, bytes)| (id, bytes, self.image_used.get(&id).copied().unwrap_or(0.0))).collect();
+        for id in evictions(&held, self.renderer.image_bytes, IMAGE_BUDGET, &needed) {
+            self.renderer.remove_image(id);
+            self.view.forget_image(id);
+            self.image_used.remove(&id);
+        }
     }
 
     /// Over budget: drop the meshes the scene no longer uses, oldest first.
@@ -1226,15 +2026,54 @@ impl Viewer {
             }
         }
         self.view.update(now);
+        let started = clock_ms();
         let uniforms = self.view.build(self.quality, self.renderer.encode_srgb);
-        let shadows = uniforms.light_color[3] > 0.5;
-        for b in self.view.list.opaque.iter().chain(&self.view.list.blended) {
-            if let MeshKey::Asset(id) = b.key {
-                self.mesh_used.insert(id, now);
+        self.build_ms = smooth(self.build_ms, clock_ms() - started, 0.1);
+        for (key, mesh) in self.view.terrain.uploads.drain(..) {
+            match mesh {
+                Some(mesh) => self.renderer.upload_mesh(&self.gpu.device, key, &mesh),
+                None => self.renderer.remove_mesh(key),
             }
         }
-        let glow = self.quality == Quality::High;
-        self.last = self.renderer.render(&self.gpu.device, &self.gpu.queue, target, self.width, self.height, &uniforms, &self.view.list, shadows, glow);
+        let shadows = uniforms.light_color[3] > 0.5;
+        let list = &self.view.list;
+        for b in list.opaque.iter().chain(&list.blended).chain(&list.shadow).chain(&list.glow) {
+            if let MeshKey::Asset(id) | MeshKey::AssetLow(id) = b.key {
+                self.mesh_used.insert(id, now);
+            }
+            for id in b.tex.ids() {
+                if id != 0 {
+                    self.image_used.insert(id, now);
+                }
+            }
+        }
+        let glow = self.quality.bloom();
+        self.last = self.renderer.render(&self.gpu.device, &self.gpu.queue, target, self.width, self.height, &uniforms, &self.view.lights, &self.view.list, shadows, glow);
+        self.time_gpu();
+    }
+
+    /// How long the GPU takes with a frame: the time from its submit to the
+    /// queue's "work done", one frame in flight at a time. WebGL2's fences report
+    /// only when polled (the next frame), which would read as the frame interval.
+    fn time_gpu(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.gpu.backend == "webgl2" || self.gpu.backend == "gl" {
+            return;
+        }
+        let done = f64::from_bits(self.gpu_done.swap(0, Ordering::AcqRel));
+        if done > 0.0 {
+            self.gpu_ms = smooth(self.gpu_ms, done, 0.1);
+            self.gpu_waiting = false;
+        }
+        if !self.gpu_waiting {
+            self.gpu_waiting = true;
+            let started = clock_ms();
+            let slot = self.gpu_done.clone();
+            self.gpu.queue.on_submitted_work_done(move || {
+                let ms = (clock_ms() - started).max(0.001);
+                slot.store(ms.to_bits(), Ordering::Release);
+            });
+        }
     }
 
     /// The platform measured `ms` of CPU time for the last `frame`.
@@ -1282,14 +2121,26 @@ impl Viewer {
     }
 
     pub fn stats(&self) -> Stats {
-        let (parts, drawn) = self.view.counts();
+        let (parts, _) = self.view.counts();
+        let list = &self.view.list;
         Stats {
             fps: self.fps,
             frame_ms: self.cpu_ms,
+            build_ms: self.build_ms,
+            gpu_ms: self.gpu_ms,
+            culled: list.culled,
+            lod_dropped: list.lod_dropped,
+            low_poly: list.low_poly,
+            shadow_casters: list.shadow.iter().map(|b| b.count).sum(),
+            uploaded: self.last.uploaded,
             parts,
-            drawn,
+            drawn: list.drawn(),
             meshes: self.view.loaded_meshes() as u32,
             meshes_missing: self.view.missing_meshes().len() as u32,
+            images: self.view.loaded_images() as u32,
+            images_missing: self.view.missing_images().len() as u32,
+            mesh_bytes: self.renderer.mesh_bytes,
+            image_bytes: self.renderer.image_bytes,
             moving: self.view.interp.moving() as u32,
             draw_calls: self.last.draw_calls,
             triangles: self.last.triangles,
@@ -1298,8 +2149,17 @@ impl Viewer {
             quality: self.quality.name().to_string(),
             msaa: self.renderer.samples(),
             shadow_map: if self.quality.shadow_size() > 0 { self.renderer.shadow_size() } else { 0 },
+            lights: self.view.scene.lights.len() as u32,
+            lights_drawn: self.view.lights.count() as u32,
+            guis: self.view.scene.guis.len() as u32,
+            guis_drawn: self.view.list.gui.drawn,
+            gui_quads: self.view.list.gui.quads.len() as u32,
             width: self.width,
             height: self.height,
+            terrain_blocks: self.view.terrain.stats.blocks,
+            terrain_regions: self.view.terrain.stats.regions,
+            terrain_waiting: self.view.terrain.stats.waiting,
+            effects: self.view.effects.stats,
         }
     }
 }
@@ -1318,6 +2178,22 @@ impl recording::Sink for Viewer {
     fn mesh_failed(&mut self, id: u64) {
         Viewer::mesh_failed(self, id);
     }
+    fn image(&mut self, id: u64, bytes: &[u8]) {
+        #[cfg(feature = "native")]
+        if let Err(e) = self.add_image(id, bytes) {
+            log::warn!("rove-render: image {id}: {e}");
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = (id, bytes);
+    }
+    fn image_rgba(&mut self, id: u64, width: u32, height: u32, rgba: &[u8]) {
+        if let Err(e) = self.add_image_rgba(id, width, height, rgba) {
+            log::warn!("rove-render: image {id}: {e}");
+        }
+    }
+    fn image_failed(&mut self, id: u64) {
+        Viewer::image_failed(self, id);
+    }
 }
 
 impl recording::Sink for SceneView {
@@ -1326,12 +2202,29 @@ impl recording::Sink for SceneView {
     }
     fn mesh(&mut self, id: u64, bytes: &[u8]) {
         match format::mesh::decode(bytes) {
-            Ok(m) => self.add_mesh_info(id, MeshInfo::of(&meshes::from_rsm1(&m))),
+            Ok(m) => {
+                let cpu = meshes::from_rsm1(&m);
+                self.add_mesh_info(id, MeshInfo::of(&cpu));
+                self.set_mesh_lod(id, !meshes::simplify(&cpu, meshes::LOD_CELLS).is_empty());
+            }
             Err(_) => self.mesh_failed(id),
         }
     }
     fn mesh_failed(&mut self, id: u64) {
         SceneView::mesh_failed(self, id);
+    }
+    fn image(&mut self, id: u64, bytes: &[u8]) {
+        if textures::sniff(bytes).is_some() {
+            self.add_image_info(id, 0, 0);
+        } else {
+            SceneView::image_failed(self, id);
+        }
+    }
+    fn image_rgba(&mut self, id: u64, width: u32, height: u32, _rgba: &[u8]) {
+        self.add_image_info(id, width, height);
+    }
+    fn image_failed(&mut self, id: u64) {
+        SceneView::image_failed(self, id);
     }
 }
 
@@ -1363,19 +2256,298 @@ mod tests {
     fn opaque_parts_batch_by_mesh_and_transparent_ones_sort_far_to_near() {
         let mut v = view_with(vec![part(1, 0.0, 0, 256), part(2, 4.0, 0, 256), part(3, -50.0, 128, 256), part(4, 50.0, 128, 256), part(5, 8.0, 255, 256), part(6, 9.0, 0, 1584)]);
         v.camera.set_mode(CameraMode::Fly);
-        v.camera.eye = Vec3::new(45.0, 1.0, 10.0);
+        // Looking at the middle of the row from (45, 1, 60): every part is in view.
+        v.camera.yaw = 45f32.atan2(60.0);
+        v.camera.pitch = 0.0;
+        v.update(32.0);
+        v.camera.eye = Vec3::new(45.0, 1.0, 60.0);
+        v.update(48.0);
+        v.camera.eye = Vec3::new(45.0, 1.0, 60.0);
         let u = v.build(Quality::High, true);
         // Two opaque blocks in one batch; the invisible part isn't drawn.
-        assert_eq!(v.list.opaque, vec![Batch { key: MeshKey::Block, two_sided: false, start: 0, count: 2 }]);
+        assert_eq!(v.list.opaque, vec![Batch { key: MeshKey::Block, two_sided: false, tex: TexSet::NONE, start: 0, count: 2 }]);
         // Transparent: part 3 (far) first, then the force field (6), then 4 (near).
         assert_eq!(v.list.blended.iter().map(|b| b.count).sum::<u32>(), 3);
-        let order: Vec<f32> = v.list.instances[2..].iter().map(|i| i.origin[0]).collect();
+        let order: Vec<f32> = v.list.instances[2..5].iter().map(|i| i.origin[0]).collect();
         assert_eq!(order, vec![-50.0, 9.0, 50.0]);
         assert_eq!(v.counts(), (6, 5));
         assert_eq!(u.params[1], 1.0, "the shader encodes sRGB");
         assert_eq!(u.light_color[3], 1.0, "shadows on at high quality");
         let low = v.build(Quality::Low, false);
         assert_eq!((low.light_color[3], low.params[3]), (0.0, 0.0));
+    }
+
+    fn sized(id: u32, at: [f32; 3], size: f32, shape: Shape, material: u16) -> Record {
+        Record::PartNew {
+            id,
+            look: Look { shape, flags: part_flags::CAST_SHADOW, size: [size; 3], color: [200, 100, 50], transparency: 0, reflectance: 0, material },
+            pose: Pose { position: at, rotation: [0.0, 0.0, 0.0, 1.0] },
+            group: 0,
+            name: format!("P{id}"),
+            instance: format!("i{id}"),
+        }
+    }
+
+    /// A view looking down -Z from (0, 1, 0), 1280 x 720.
+    fn looking_north(records: Vec<Record>) -> SceneView {
+        let mut v = view_with(records);
+        v.camera.set_mode(CameraMode::Fly);
+        v.camera.eye = Vec3::new(0.0, 1.0, 0.0);
+        v.camera.yaw = 0.0;
+        v.camera.pitch = 0.0;
+        v.viewport = (1280.0, 720.0);
+        v.update(32.0);
+        v.camera.eye = Vec3::new(0.0, 1.0, 0.0);
+        v
+    }
+
+    fn drawn_ids(v: &SceneView, batches: &[Batch]) -> Vec<f32> {
+        let mut xs: Vec<f32> = batches.iter().flat_map(|b| v.list.instances[b.start as usize..(b.start + b.count) as usize].iter().map(|i| i.origin[2])).collect();
+        xs.sort_by(f32::total_cmp);
+        xs
+    }
+
+    #[test]
+    fn parts_behind_the_camera_are_not_drawn_but_still_stop_rays_and_clicks() {
+        let mut v = looking_north(vec![sized(1, [0.0, 1.0, -20.0], 2.0, Shape::Block, 256), sized(2, [0.0, 1.0, 20.0], 2.0, Shape::Block, 256)]);
+        v.build(Quality::Low, true);
+        assert_eq!(drawn_ids(&v, &v.list.opaque), vec![-20.0], "only the part in front");
+        assert_eq!((v.list.culled, v.list.lod_dropped), (1, 0));
+        // Both are still in the world the camera and the prediction see.
+        assert_eq!(v.counts(), (2, 2));
+        assert!(v.raycast(Vec3::new(0.0, 1.0, 0.0), Vec3::Z, 100.0).is_some(), "the part behind stops a ray");
+    }
+
+    #[test]
+    fn small_far_parts_drop_by_screen_size_first_on_low_quality() {
+        // On a 720-pixel view a 1-stud block 500 studs away is about 0.9 pixels across
+        // its radius: drawn on medium and high, left out on low; a 0.1-stud bolt there is
+        // left out everywhere, and a 40-stud tower there is drawn everywhere.
+        let mut v = looking_north(vec![
+            sized(1, [0.0, 1.0, -500.0], 1.0, Shape::Block, 256),
+            sized(2, [3.0, 1.0, -500.0], 0.1, Shape::Block, 256),
+            sized(3, [-60.0, 20.0, -500.0], 40.0, Shape::Block, 256),
+        ]);
+        let mut drawn = Vec::new();
+        for q in [Quality::High, Quality::Medium, Quality::Low] {
+            v.build(q, true);
+            drawn.push((v.list.drawn(), v.list.lod_dropped));
+        }
+        assert_eq!(drawn, vec![(2, 1), (2, 1), (1, 2)]);
+        // The selection is drawn whatever its size.
+        v.select(Some("i2"));
+        v.build(Quality::Low, true);
+        assert_eq!(v.list.drawn(), 2);
+    }
+
+    #[test]
+    fn far_balls_and_cylinders_draw_with_fewer_facets() {
+        let mut v = looking_north(vec![sized(1, [0.0, 1.0, -8.0], 2.0, Shape::Ball, 256), sized(2, [0.0, 1.0, -300.0], 2.0, Shape::Ball, 256), sized(3, [4.0, 1.0, -300.0], 2.0, Shape::Cylinder, 256)]);
+        v.build(Quality::High, true);
+        let mut keys: Vec<(MeshKey, u32)> = v.list.opaque.iter().map(|b| (b.key, b.count)).collect();
+        keys.sort();
+        assert_eq!(keys, vec![(MeshKey::Ball, 1), (MeshKey::BallLow, 1), (MeshKey::CylinderXLow, 1)]);
+        assert_eq!(v.list.low_poly, 2);
+    }
+
+    #[test]
+    fn far_mesh_parts_draw_their_simplified_triangles_when_the_mesh_has_them() {
+        let mesh = |id: u64| format::MeshRef { kind: format::MeshKind::MeshPart, mesh_type: 0, mesh: id, texture: 0, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        let mut v = looking_north(vec![
+            sized(1, [0.0, 1.0, -8.0], 2.0, Shape::Block, 256),
+            Record::PartMesh { id: 1, mesh: mesh(70) },
+            sized(2, [0.0, 1.0, -300.0], 2.0, Shape::Block, 256),
+            Record::PartMesh { id: 2, mesh: mesh(70) },
+            sized(3, [3.0, 1.0, -300.0], 2.0, Shape::Block, 256),
+            Record::PartMesh { id: 3, mesh: mesh(71) },
+        ]);
+        let info = MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1, uvs: false };
+        v.add_mesh_info(70, info);
+        v.add_mesh_info(71, info);
+        v.set_mesh_lod(70, true);
+        v.update(32.0 + MESH_FADE_MS + 1.0);
+        v.camera.eye = Vec3::new(0.0, 1.0, 0.0);
+        v.build(Quality::High, true);
+        let mut keys: Vec<(MeshKey, u32)> = v.list.opaque.iter().map(|b| (b.key, b.count)).collect();
+        keys.sort();
+        // The near one whole, the far one simplified; 71 has no simplified triangles.
+        assert_eq!(keys, vec![(MeshKey::Asset(70), 1), (MeshKey::Asset(71), 1), (MeshKey::AssetLow(70), 1)]);
+        assert_eq!(v.list.low_poly, 1);
+        v.forget_mesh(70);
+        v.add_mesh_info(70, info);
+        v.build(Quality::High, true);
+        assert!(v.list.opaque.iter().all(|b| !matches!(b.key, MeshKey::AssetLow(_))), "forgotten with its mesh");
+    }
+
+    #[test]
+    fn the_shadow_pass_draws_only_casters_in_the_suns_box_even_off_screen() {
+        let mut v = looking_north(vec![
+            sized(1, [0.0, 1.0, -20.0], 2.0, Shape::Block, 256),
+            // Behind the camera, near: casts into the view.
+            sized(2, [0.0, 1.0, 20.0], 2.0, Shape::Block, 256),
+            // Far beyond the shadow map's reach (160 studs on high).
+            sized(3, [0.0, 1.0, -900.0], 30.0, Shape::Block, 256),
+            // A part that doesn't cast shadows (CastShadow off).
+            Record::PartNew {
+                id: 4,
+                look: Look { shape: Shape::Block, flags: 0, size: [2.0; 3], color: [9; 3], transparency: 0, reflectance: 0, material: 256 },
+                pose: Pose { position: [2.0, 1.0, -20.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+                group: 0,
+                name: "NoShadow".into(),
+                instance: "i4".into(),
+            },
+        ]);
+        v.build(Quality::High, true);
+        assert_eq!(drawn_ids(&v, &v.list.shadow), vec![-20.0, 20.0]);
+        assert!(v.list.shadow.iter().all(|b| b.count > 0));
+        assert_eq!(drawn_ids(&v, &v.list.opaque), vec![-900.0, -20.0, -20.0]);
+        v.build(Quality::Low, true);
+        assert!(v.list.shadow.is_empty(), "no shadow map on low quality");
+    }
+
+    #[test]
+    fn the_glow_image_draws_what_glows_and_what_is_big_enough_to_hide_it() {
+        let neon = sized(1, [0.0, 1.0, -30.0], 2.0, Shape::Block, 288);
+        let wall = sized(2, [0.0, 1.0, -10.0], 8.0, Shape::Block, 256);
+        let pebble = sized(3, [6.0, 1.0, -200.0], 0.5, Shape::Block, 256);
+        let mut v = looking_north(vec![neon, wall, pebble]);
+        v.build(Quality::High, true);
+        assert!(v.list.glowing);
+        assert_eq!(drawn_ids(&v, &v.list.glow), vec![-30.0, -10.0]);
+        v.build(Quality::Medium, true);
+        assert!(v.list.glow.is_empty(), "no glow below high quality");
+        // Nothing glows: no glow image at all.
+        let mut plain = looking_north(vec![sized(2, [0.0, 1.0, -10.0], 8.0, Shape::Block, 256)]);
+        plain.build(Quality::High, true);
+        assert!(!plain.list.glowing && plain.list.glow.is_empty());
+    }
+
+    #[test]
+    fn moving_parts_come_after_still_ones_so_a_still_world_uploads_nothing_new() {
+        let mut v = looking_north(vec![sized(1, [0.0, 1.0, -20.0], 2.0, Shape::Block, 256), sized(2, [3.0, 1.0, -20.0], 2.0, Shape::Block, 256), sized(3, [-3.0, 1.0, -20.0], 2.0, Shape::Block, 256)]);
+        v.interp.fixed_delay = Some(100.0);
+        let moved = encode(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::PartPose { id: 1, pose: Pose { position: [0.0, 4.0, -20.0], rotation: [0.0, 0.0, 0.0, 1.0] } }] });
+        v.apply_frame_at(&moved, 1000.0).unwrap();
+        v.update(1050.0);
+        v.build(Quality::Low, true);
+        // Two batches of blocks: the still pair first, then the mover.
+        assert_eq!(v.list.opaque.iter().map(|b| (b.key, b.count)).collect::<Vec<_>>(), vec![(MeshKey::Block, 2), (MeshKey::Block, 1)]);
+        let still: Vec<[f32; 3]> = v.list.instances[..2].iter().map(|i| i.origin).collect();
+        v.update(1070.0);
+        v.build(Quality::Low, true);
+        assert_eq!(v.list.instances[..2].iter().map(|i| i.origin).collect::<Vec<_>>(), still, "the still parts' instances stay put");
+        let a = bytemuck::cast_slice::<Instance, u8>(&v.list.instances).to_vec();
+        v.update(1090.0);
+        v.build(Quality::Low, true);
+        let b = bytemuck::cast_slice::<Instance, u8>(&v.list.instances).to_vec();
+        let changed: usize = draw::changed_ranges(&a, &b, 60).iter().map(|r| r.len()).sum();
+        assert!(changed <= 60, "only the mover's instance changed: {changed} bytes");
+    }
+
+    #[test]
+    fn part_budgets_and_lod_follow_the_quality() {
+        assert!(Quality::Low.part_budget() < Quality::Medium.part_budget() && Quality::Medium.part_budget() < Quality::High.part_budget());
+        assert!(Quality::Low.lod_pixels() > Quality::Medium.lod_pixels() && Quality::Medium.lod_pixels() > Quality::High.lod_pixels());
+        assert!(Quality::Low.low_poly_pixels() > Quality::High.low_poly_pixels());
+        // Brookhaven's 19 500 parts in view (26 Dec 2026) fit every tier but low's.
+        assert!(Quality::Medium.part_budget() >= 20_000);
+    }
+
+    #[test]
+    fn material_detail_follows_quality_and_the_device_cap() {
+        let mut v = view_with(vec![part(1, 0.0, 0, 512), part(2, 4.0, 0, 1056)]);
+        v.camera.set_mode(CameraMode::Fly);
+        v.camera.eye = Vec3::new(0.0, 4.0, 12.0);
+        let level = |v: &mut SceneView, q| v.build(q, true).light_dir[3];
+        assert_eq!(level(&mut v, Quality::High), materials::detail::FULL as f32);
+        assert_eq!(level(&mut v, Quality::Medium), materials::detail::PATTERNS as f32);
+        assert_eq!(level(&mut v, Quality::Low), materials::detail::FLAT as f32);
+        // A WebGL2 device stops at patterns, whatever the quality.
+        v.material_cap = materials::backend_cap("webgl2");
+        assert_eq!(level(&mut v, Quality::High), materials::detail::PATTERNS as f32);
+        assert_eq!(level(&mut v, Quality::Low), materials::detail::FLAT as f32);
+        // The instances still carry each part's pattern for the shader.
+        let pats: Vec<u8> = v.list.instances.iter().map(|i| i.params[3]).collect();
+        assert!(pats.contains(&materials::pattern::WOOD) && pats.contains(&materials::pattern::DIAMOND), "{pats:?}");
+        // The light direction itself is untouched.
+        let u = v.build(Quality::High, true);
+        assert!((Vec3::new(u.light_dir[0], u.light_dir[1], u.light_dir[2]).length() - 1.0).abs() < 1e-3);
+    }
+
+    fn light(part: u32, kind: format::LightKind, at: [f32; 3]) -> format::Light {
+        format::Light { kind, flags: 0, part, pose: Pose { position: at, rotation: [0.0, 0.0, 0.0, 1.0] }, color: [255, 200, 150], brightness: 2.0, range: 12.0, angle: 90.0, face: 1 }
+    }
+
+    #[test]
+    fn lights_follow_their_part_as_drawn_and_stand_alone_in_the_world() {
+        let mut v = view_with(vec![
+            part(1, 0.0, 0, 256),
+            Record::Light { id: 10, light: light(1, format::LightKind::PointLight, [0.0, 2.0, 0.0]) },
+            Record::Light { id: 11, light: light(0, format::LightKind::SpotLight, [30.0, 8.0, 0.0]) },
+            Record::Light { id: 12, light: light(77, format::LightKind::PointLight, [0.0; 3]) },
+            Record::Light { id: 13, light: format::Light { face: 2, ..light(1, format::LightKind::SurfaceLight, [0.0; 3]) } },
+        ]);
+        v.camera.set_mode(CameraMode::Fly);
+        v.camera.eye = Vec3::new(10.0, 10.0, 60.0);
+        v.camera.update(0.0, 16.0, &camera::Subject::default());
+        v.build(Quality::High, true);
+        // The part's light, the world light and the surface light; not the one whose part isn't here.
+        assert_eq!(v.lights.count(), 3);
+        let at = |v: &SceneView, kind: f32| v.lights.items[..v.lights.count()].iter().find(|l| l.color_kind[3] == kind).copied().unwrap();
+        let point = at(&v, 0.0);
+        assert_eq!(&point.pos_range[..3], &[0.0, 3.0, 0.0], "the part (at y 1) plus the light's own offset");
+        assert_eq!(point.pos_range[3], 12.0);
+        let spot = at(&v, 1.0);
+        assert_eq!(&spot.pos_range[..3], &[30.0, 8.0, 0.0]);
+        assert!((spot.dir_cos[1] - 1.0).abs() < 1e-5, "Top: shines up");
+        // The SurfaceLight on the part's Back face (+Z): its centre 1 stud out (the part is 2 studs).
+        let surface = at(&v, 2.0);
+        assert!((Vec3::from_slice(&surface.pos_range[..3]) - Vec3::new(0.0, 1.0, 1.0)).length() < 1e-5);
+        assert!((Vec3::from_slice(&surface.dir_cos[..3]) - Vec3::Z).length() < 1e-5);
+        // Its colour is linear Color * Brightness.
+        assert!((point.color_kind[0] - 2.0).abs() < 1e-4 && point.color_kind[2] < point.color_kind[0]);
+
+        // The part moves: its light goes with it. Off: gone.
+        let moved = encode(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::PartPose { id: 1, pose: Pose { position: [5.0, 1.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] } }, Record::LightDel { id: 11 }] });
+        v.apply_frame_at(&moved, 20.0).unwrap();
+        v.update(2000.0);
+        v.build(Quality::High, true);
+        assert_eq!(v.lights.count(), 2);
+        assert_eq!(&at(&v, 0.0).pos_range[..3], &[5.0, 3.0, 0.0]);
+    }
+
+    #[test]
+    fn the_light_budget_and_neon_glow_degrade_with_the_quality() {
+        let mut records = vec![];
+        for i in 0..40u32 {
+            records.push(part(i + 1, i as f32 * 3.0, 0, 288));
+            records.push(Record::Light { id: 100 + i, light: light(i + 1, format::LightKind::PointLight, [0.0, 1.0, 0.0]) });
+        }
+        let mut v = view_with(records);
+        v.camera.set_mode(CameraMode::Fly);
+        v.camera.eye = Vec3::new(-20.0, 30.0, 90.0);
+        v.camera.update(0.0, 16.0, &camera::Subject::default());
+        // Neon parts in the main pass (the shadow and glow passes have their own instances).
+        let neon = |v: &SceneView| v.list.opaque.iter().flat_map(|b| &v.list.instances[b.start as usize..(b.start + b.count) as usize]).filter(|i| i.params[0] == materials::class::NEON).count();
+        v.build(Quality::High, true);
+        assert_eq!(v.lights.count(), Quality::High.max_lights());
+        assert!(v.list.glowing);
+        assert_eq!(v.list.halos.count, 0, "High blooms instead");
+        // Every Neon part is drawn but the ones outside the view (culled).
+        let shown = neon(&v);
+        assert!(shown >= 30, "{shown}");
+        assert_eq!(shown as u32 + v.list.culled + v.list.lod_dropped, 40);
+        v.build(Quality::Medium, true);
+        assert_eq!(v.lights.count(), Quality::Medium.max_lights());
+        assert_eq!(v.list.halos.count as usize, shown, "one halo per Neon part in view");
+        v.build(Quality::Low, false);
+        assert!(v.lights.count() <= Quality::Low.max_lights());
+        assert_eq!(v.lights.info[1], 0.0, "no highlights from lights on Low");
+        let h = v.list.halos;
+        assert_eq!(h.count as usize, shown);
+        // The halos are the Neon parts' boxes (half size), after every other instance.
+        assert_eq!(h.start + h.count, v.list.instances.len() as u32);
+        assert_eq!(v.list.instances[h.start as usize].scale, [1.0; 3]);
     }
 
     #[test]
@@ -1385,7 +2557,7 @@ mod tests {
         let brick = format::MeshRef { kind: format::MeshKind::SpecialMesh, mesh_type: 6, mesh: 44, ..mesh };
         let mut v = view_with(vec![part(1, 0.0, 0, 256), Record::PartMesh { id: 1, mesh }, part(2, 0.0, 0, 256), Record::PartMesh { id: 2, mesh: file }, part(3, 0.0, 0, 256), Record::PartMesh { id: 3, mesh: brick }]);
         assert_eq!(v.missing_meshes(), vec![42, 43]);
-        v.add_mesh_info(42, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1 });
+        v.add_mesh_info(42, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1, uvs: false });
         v.mesh_failed(43);
         assert!(v.missing_meshes().is_empty());
         assert_eq!(v.mesh_progress(), MeshProgress { needed: 2, ready: 1, failed: 1, missing: 0 });
@@ -1427,7 +2599,8 @@ mod tests {
         v.select(Some("i1"));
         v.build(Quality::Low, true);
         assert_eq!(v.list.lines.len(), 24, "a selection box");
-        assert_eq!(v.list.instances[0].params[2] & flags::SELECTED, flags::SELECTED);
+        let sel = v.list.instances.iter().find(|i| i.origin[0] == 10.0).unwrap();
+        assert_eq!(sel.params[2] & flags::SELECTED, flags::SELECTED);
     }
 
     #[test]
@@ -1523,7 +2696,37 @@ mod tests {
         assert!(mine.visible, "{mine:?}");
         assert!(mine.x > 300.0 && mine.x < 980.0 && mine.y > 0.0 && mine.y < 360.0, "{mine:?}");
         v.build(Quality::Medium, true);
-        assert!(v.list.opaque.len() >= 5 && !v.list.blended.is_empty());
+        assert!(v.list.opaque.len() >= 5, "{:?}", v.list.opaque);
+        assert!(v.list.culled > 0, "the showcase behind the camera isn't drawn");
+    }
+
+    #[test]
+    fn in_world_guis_draw_within_each_quality_and_low_drops_text_outlines() {
+        let (low, mid, high) = (Quality::Low.gui_budget(), Quality::Medium.gui_budget(), Quality::High.gui_budget());
+        assert!(low.guis <= mid.guis && mid.guis <= high.guis);
+        assert!(low.quads <= mid.quads && mid.quads <= high.quads);
+        assert!(!low.strokes && high.strokes);
+        let rec = synth::guis();
+        let mut v = SceneView::new();
+        rec.play(0, 3000.0, &mut v);
+        v.viewport = (1280.0, 720.0);
+        v.update(3000.0);
+        v.update(3016.0);
+        assert!(!v.scene.guis.is_empty());
+        let mut quads = Vec::new();
+        for q in [Quality::Low, Quality::Medium, Quality::High] {
+            v.build(q, true);
+            let list = &v.list.gui;
+            assert!(list.drawn > 0 && list.drawn as usize <= q.gui_budget().guis, "{q:?}: {}", list.drawn);
+            assert!(list.quads.len() <= q.gui_budget().quads);
+            quads.push(list.quads.len());
+        }
+        // Low leaves the text outlines out: fewer quads than Medium.
+        assert!(quads[0] < quads[1], "{quads:?}");
+        // A new generation forgets them.
+        v.apply(&Frame { flags: FLAG_RESET, generation: 99, cursor: 1, records: vec![] }, 3100.0);
+        v.build(Quality::High, true);
+        assert!(v.scene.guis.is_empty() && v.list.gui.quads.is_empty());
     }
 
     #[test]
@@ -1586,7 +2789,7 @@ mod tests {
         assert_eq!(ghost.params[2] & draw::flags::CAST_SHADOW, 0);
         assert_eq!(v.mesh_progress(), MeshProgress { needed: 1, ready: 0, failed: 0, missing: 1 });
         // It arrives at 100 ms: half-way through the fade it is the mesh, part see-through.
-        v.add_mesh_info(7, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1 });
+        v.add_mesh_info(7, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1, uvs: false });
         v.update(100.0 + MESH_FADE_MS / 2.0);
         v.build(Quality::High, true);
         let b = v.list.blended[0];
@@ -1602,7 +2805,7 @@ mod tests {
         assert_eq!(v.mesh_progress(), MeshProgress { needed: 1, ready: 1, failed: 0, missing: 0 });
         // Dropped for room and sent again: no second fade.
         v.forget_mesh(7);
-        v.add_mesh_info(7, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1 });
+        v.add_mesh_info(7, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1, uvs: false });
         v.build(Quality::High, true);
         assert!(v.list.blended.is_empty());
     }
@@ -1704,6 +2907,202 @@ mod tests {
         v.build(Quality::Low, true);
         assert!(v.list.lines.is_empty(), "the old selection is gone");
         assert_eq!(v.scene.parts.len(), 1);
+    }
+
+    fn worn(id: u32, name: &str, group: u32, mesh: Option<format::MeshRef>) -> Vec<Record> {
+        let shape = if mesh.is_some_and(|m| m.kind == format::MeshKind::MeshPart) { Shape::Mesh } else { Shape::Block };
+        let mut out = vec![Record::PartNew {
+            id,
+            look: Look { shape, flags: part_flags::CHARACTER, size: [1.0, 2.0, 1.0], color: [245, 205, 48], transparency: 0, reflectance: 0, material: 256 },
+            pose: Pose { position: [id as f32 * 3.0, 3.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            group,
+            name: name.into(),
+            instance: format!("w{id}"),
+        }];
+        if let Some(mesh) = mesh {
+            out.push(Record::PartMesh { id, mesh });
+        }
+        out
+    }
+
+    fn outfit(group: u32, shirt: u64) -> Record {
+        Record::CharLook(format::CharLook { id: group, shirt, pants: 102, graphic: 103, face: 104, ..format::CharLook::default() })
+    }
+
+    fn character(id: u32) -> Record {
+        Record::Character { id, local: false, root: 0, head: 0, health: 100.0, max_health: 100.0, team_color: [255; 3], name: format!("c{id}"), display_name: String::new() }
+    }
+
+    fn file_mesh(id: u64, texture: u64) -> format::MeshRef {
+        format::MeshRef { kind: format::MeshKind::SpecialMesh, mesh_type: 5, mesh: id, texture, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [0.5, 1.0, 1.0] }
+    }
+
+    fn tex_of(v: &SceneView, x: f32) -> Option<(MeshKey, TexSet, u8, [u8; 4])> {
+        let list = &v.list;
+        for b in list.opaque.iter().chain(&list.blended) {
+            for i in &list.instances[b.start as usize..(b.start + b.count) as usize] {
+                if (i.origin[0] - x).abs() < 1e-3 {
+                    return Some((b.key, b.tex, i.params[2], i.color));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn r6_body_parts_wear_the_templates_by_role_and_the_head_its_face() {
+        let mut records = vec![character(7), outfit(7, 101)];
+        for (id, name) in [(1, "Torso"), (2, "Left Arm"), (3, "Right Arm"), (4, "Left Leg"), (5, "Right Leg"), (6, "HumanoidRootPart")] {
+            records.extend(worn(id, name, 7, None));
+        }
+        let head_mesh = format::MeshRef { kind: format::MeshKind::SpecialMesh, mesh_type: 0, mesh: 0, texture: 0, scale: [1.25; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        records.extend(worn(8, "Head", 7, Some(head_mesh)));
+        let mut v = view_with(records);
+        // Nothing loaded yet: drawn as today (plain boxes, no images), and every image is wanted.
+        v.build(Quality::High, true);
+        assert_eq!(tex_of(&v, 3.0).map(|t| (t.0, t.1)), Some((MeshKey::Block, TexSet::NONE)));
+        assert_eq!(v.missing_images(), vec![101, 102, 103, 104]);
+        for id in [101, 102, 103, 104] {
+            v.add_image_info(id, 585, 559);
+        }
+        v.build(Quality::High, true);
+        let torso = TexSet { pants: 102, shirt: 101, graphic: 103, ..TexSet::NONE };
+        assert_eq!(tex_of(&v, 3.0).map(|t| (t.0, t.1)), Some((MeshKey::R6Torso, torso)));
+        assert_eq!(tex_of(&v, 6.0).map(|t| (t.0, t.1)), Some((MeshKey::R6LeftLimb, TexSet { shirt: 101, ..TexSet::NONE })));
+        assert_eq!(tex_of(&v, 9.0).map(|t| (t.0, t.1)), Some((MeshKey::R6RightLimb, TexSet { shirt: 101, ..TexSet::NONE })));
+        assert_eq!(tex_of(&v, 12.0).map(|t| (t.0, t.1)), Some((MeshKey::R6LeftLimb, TexSet { pants: 102, ..TexSet::NONE })));
+        assert_eq!(tex_of(&v, 15.0).map(|t| (t.0, t.1)), Some((MeshKey::R6RightLimb, TexSet { pants: 102, ..TexSet::NONE })));
+        assert_eq!(tex_of(&v, 24.0).map(|t| (t.0, t.1)), Some((MeshKey::Head, TexSet { face: 104, ..TexSet::NONE })));
+        // The skin stays the part's colour (it shows where the clothes are see-through).
+        assert_eq!(tex_of(&v, 3.0).unwrap().3, [245, 205, 48, 255]);
+        assert_eq!(v.image_progress(), MeshProgress { needed: 4, ready: 4, failed: 0, missing: 0 });
+        // A hidden face (Transparency 1) isn't drawn.
+        let hidden = format::CharLook { face_transparency: 255, ..match outfit(7, 101) { Record::CharLook(l) => l, _ => unreachable!() } };
+        v.apply(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::CharLook(hidden)] }, 20.0);
+        v.build(Quality::High, true);
+        assert_eq!(tex_of(&v, 24.0).map(|t| t.1), Some(TexSet::NONE));
+    }
+
+    #[test]
+    fn r15_meshes_wear_the_templates_with_their_own_coordinates() {
+        let mp = |id: u64| format::MeshRef { kind: format::MeshKind::MeshPart, mesh_type: 0, mesh: id, texture: 0, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        let mut records = vec![character(9), outfit(9, 101)];
+        for (id, name) in [(1, "UpperTorso"), (2, "LowerTorso"), (3, "LeftLowerArm"), (4, "RightFoot")] {
+            records.extend(worn(id, name, 9, Some(mp(500 + id as u64))));
+        }
+        let mut v = view_with(records);
+        for id in [101, 102, 103] {
+            v.add_image_info(id, 585, 559);
+        }
+        let with_uvs = MeshInfo { min: Vec3::splat(-0.5), max: Vec3::splat(0.5), vertices: 3, triangles: 1, uvs: true };
+        for id in [501, 502, 503] {
+            v.add_mesh_info(id, with_uvs);
+        }
+        // A mesh without texture coordinates can't wear anything.
+        v.add_mesh_info(504, MeshInfo { uvs: false, ..with_uvs });
+        v.build(Quality::High, true);
+        assert_eq!(tex_of(&v, 3.0).map(|t| t.1), Some(TexSet { pants: 102, shirt: 101, graphic: 103, ..TexSet::NONE }));
+        assert_eq!(tex_of(&v, 6.0).map(|t| t.1), Some(TexSet { pants: 102, shirt: 101, ..TexSet::NONE }));
+        assert_eq!(tex_of(&v, 9.0).map(|t| t.1), Some(TexSet { shirt: 101, ..TexSet::NONE }));
+        assert_eq!(tex_of(&v, 12.0).map(|t| t.1), Some(TexSet::NONE));
+        assert_eq!(tex_of(&v, 3.0).map(|t| t.0), Some(MeshKey::Asset(501)), "R15 keeps its own meshes");
+    }
+
+    #[test]
+    fn mesh_textures_draw_with_their_mode_and_a_failed_image_leaves_the_plain_colour() {
+        let mut records = Vec::new();
+        records.extend(worn(1, "Handle", 0, Some(file_mesh(700, 801))));
+        records.extend(worn(2, "Handle", 0, Some(file_mesh(700, 802))));
+        let sa = format::MeshRef { kind: format::MeshKind::MeshPart, mesh_type: format::mesh_part::SURFACE_APPEARANCE | format::mesh_part::ALPHA_CUTOUT, mesh: 700, texture: 803, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        records.extend(worn(3, "Hair", 0, Some(sa)));
+        let mut v = view_with(records);
+        v.add_mesh_info(700, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1, uvs: true });
+        v.add_image_info(801, 64, 64);
+        v.image_failed(802);
+        v.add_image_info(803, 64, 64);
+        v.build(Quality::High, true);
+        // A SpecialMesh's texture replaces the colour; VertexColor (0.5, 1, 1) tints it.
+        let (key, set, fl, color) = tex_of(&v, 3.0).unwrap();
+        assert_eq!((key, set.base), (MeshKey::Asset(700), 801));
+        assert!(fl & flags::TEX_MULTIPLY != 0);
+        assert_eq!(&color[..3], &[128, 255, 255]);
+        // Its image failed: today's look (the part's colour times VertexColor), no textures.
+        let (_, set, fl, color) = tex_of(&v, 6.0).unwrap();
+        assert!(set.is_none() && fl & (flags::TEX_MULTIPLY | flags::TEX_CUTOUT) == 0);
+        assert_eq!(&color[..3], &[123, 205, 48]);
+        assert_eq!(v.image_progress(), MeshProgress { needed: 3, ready: 2, failed: 1, missing: 0 });
+        assert!(v.missing_images().is_empty(), "a failed image isn't asked for again");
+        // A SurfaceAppearance in Transparency mode cuts out.
+        let (_, set, fl, _) = tex_of(&v, 9.0).unwrap();
+        assert_eq!(set.base, 803);
+        assert!(fl & flags::TEX_CUTOUT != 0);
+        // An image that arrives after failing is used.
+        v.add_image_info(802, 64, 64);
+        v.build(Quality::High, true);
+        assert_eq!(tex_of(&v, 6.0).unwrap().1.base, 802);
+    }
+
+    #[test]
+    fn parts_batch_by_texture_set() {
+        let mut records = vec![character(1), character(2), character(3), outfit(1, 101), outfit(2, 101), outfit(3, 111)];
+        records.extend(worn(1, "Torso", 1, None));
+        records.extend(worn(2, "Torso", 2, None));
+        records.extend(worn(3, "Torso", 3, None));
+        let mut v = view_with(records);
+        for id in [101, 102, 103, 111] {
+            v.add_image_info(id, 585, 559);
+        }
+        v.build(Quality::High, true);
+        // The same outfit shares one batch; another outfit gets its own.
+        let torsos: Vec<(TexSet, u32)> = v.list.opaque.iter().filter(|b| b.key == MeshKey::R6Torso).map(|b| (b.tex, b.count)).collect();
+        assert_eq!(torsos.len(), 2, "{torsos:?}");
+        assert!(torsos.contains(&(TexSet { pants: 102, shirt: 101, graphic: 103, ..TexSet::NONE }, 2)));
+        assert!(torsos.contains(&(TexSet { pants: 102, shirt: 111, graphic: 103, ..TexSet::NONE }, 1)));
+    }
+
+    #[test]
+    fn images_over_the_budget_go_least_recently_drawn_first_but_never_ones_in_use() {
+        let mib = 1024 * 1024;
+        let held = [(1, 30 * mib, 100.0), (2, 30 * mib, 50.0), (3, 30 * mib, 10.0), (4, 30 * mib, 5.0)];
+        let needed: HashSet<u64> = [4].into_iter().collect();
+        // 120 MiB held, 64 allowed: 3 (oldest idle) then 2 go; 4 is in use, 1 is newest.
+        assert_eq!(evictions(&held, 120 * mib, 64 * mib, &needed), vec![3, 2]);
+        assert!(evictions(&held, 60 * mib, 64 * mib, &needed).is_empty());
+        // Everything in use: nothing goes, even over the budget.
+        let all: HashSet<u64> = [1, 2, 3, 4].into_iter().collect();
+        assert!(evictions(&held, 120 * mib, 64 * mib, &all).is_empty());
+    }
+
+    #[test]
+    fn images_get_smaller_as_the_budget_fills() {
+        let mib = 1024 * 1024;
+        assert_eq!(budget_cap(1024, 0, 64 * mib), 1024);
+        assert_eq!(budget_cap(1024, 32 * mib, 64 * mib), 512);
+        assert_eq!(budget_cap(1024, 48 * mib, 64 * mib), 256);
+        assert_eq!(budget_cap(1024, 64 * mib, 64 * mib), 64);
+        assert_eq!(budget_cap(256, 60 * mib, 64 * mib), 64);
+        assert_eq!(budget_cap(32, 100 * mib, 64 * mib), 32);
+        // 200 textures of 1024 x 1024 (5.3 MiB each with mips at full size): the total stays
+        // within about 1.5 times the budget.
+        let mut used = 0u64;
+        for _ in 0..200 {
+            let side = budget_cap(1024, used, 64 * mib) as u64;
+            used += side * side * 4 * 4 / 3;
+        }
+        assert!(used < 96 * mib, "{} MiB", used / mib);
+    }
+
+    #[test]
+    fn the_outfit_scene_loads_its_images_and_one_fails() {
+        let rec = synth::outfit();
+        let mut v = SceneView::new();
+        rec.play(0, f64::INFINITY, &mut v);
+        v.update(5000.0);
+        v.build(Quality::High, true);
+        assert_eq!(v.image_progress(), MeshProgress { needed: 6, ready: 5, failed: 1, missing: 0 });
+        let textured = v.list.opaque.iter().filter(|b| !b.tex.is_none()).count();
+        assert!(textured >= 8, "{textured} textured batches");
+        assert!(v.list.opaque.iter().any(|b| b.key == MeshKey::R6Torso));
     }
 
     fn body(id: u32, name: &str, at: [f32; 3], rotation: [f32; 4]) -> Record {
