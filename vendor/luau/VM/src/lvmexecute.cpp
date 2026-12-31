@@ -164,9 +164,10 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
     { \
         if (SingleStep) \
             dtab = (L->global->cb.debugstep || ((L->rovecalls & ROVE_THREAD_ENVLOG) && (cl->l.p->execflags & PEF_ROVE_ENVLOG) && \
-                                                   (rove_envrecon_on || ((L->rovecalls & ROVE_THREAD_ENVPENDING) && int(L->ci - L->base_ci) <= L->rovependingci)))) \
+                                                   ((rove_envrecon_on && !(L->ci->flags & ROVE_CALLINFO_NORECON)) || \
+                                                       ((L->rovecalls & ROVE_THREAD_ENVPENDING) && int(L->ci - L->base_ci) <= L->rovependingci)))) \
                        ? kStepAll \
-                   : ((L->rovecalls & ROVE_THREAD_ENVLOG) && (cl->l.p->execflags & PEF_ROVE_ENVLOG)) ? kHookTable \
+                   : ((L->rovecalls & ROVE_THREAD_ENVLOG) && (cl->l.p->execflags & PEF_ROVE_ENVLOG)) ? (rove_envrecon_on ? kHookRecon : kHookTable) \
                                                                                                      : kDispatchTable; \
     } while (0)
 #define VM_CONTINUE(op) goto* kDispatchTable[uint8_t(op)]
@@ -303,7 +304,7 @@ static void luau_addexeccount(Proto* p, double count)
 }
 
 // Rove: fills the single-step dispatch tables (see VM_RETABLE).
-static bool rove_step_tables(const void** all, const void** hook, const void* const* direct, const void* step)
+static bool rove_step_tables(const void** all, const void** hook, const void** hookrecon, const void* const* direct, const void* step)
 {
     static const LuauOpcode hooked[] = {LOP_GETGLOBAL, LOP_SETGLOBAL, LOP_GETIMPORT, LOP_GETTABLEKS, LOP_GETUDATAKS, LOP_GETTABLE, LOP_SETTABLEKS,
         LOP_SETUDATAKS, LOP_SETTABLE, LOP_NAMECALL, LOP_NAMECALLUDATA, LOP_CALL, LOP_FASTCALL, LOP_FASTCALL1, LOP_FASTCALL2, LOP_FASTCALL2K,
@@ -315,6 +316,13 @@ static bool rove_step_tables(const void** all, const void** hook, const void* co
     }
     for (LuauOpcode op : hooked)
         hook[op] = step;
+    // A frame the reconstruction trace does not record (ROVE_CALLINFO_NORECON): the
+    // logger's ops plus what the trace still follows in it.
+    for (int i = 0; i < 256; i++)
+        hookrecon[i] = hook[i];
+    hookrecon[LOP_RETURN] = step;
+    hookrecon[LOP_CLOSEUPVALS] = step;
+    hookrecon[LOP_PREPVARARGS] = step;
     return true;
 }
 
@@ -327,7 +335,8 @@ static void luau_execute(lua_State* L)
     // logger records (the list of rove_envlog_begin, vm_envlog.cpp).
     static const void* kStepAll[256];
     static const void* kHookTable[256];
-    static const bool kTablesReady = rove_step_tables(kStepAll, kHookTable, kDispatchTable, &&dispatch);
+    static const void* kHookRecon[256];
+    static const bool kTablesReady = rove_step_tables(kStepAll, kHookTable, kHookRecon, kDispatchTable, &&dispatch);
     (void)kTablesReady;
     const void* const* dtab = kDispatchTable;
 #endif

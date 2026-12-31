@@ -205,6 +205,10 @@ pub struct Graph {
     pub backs: HashMap<u32, Vec<(u32, u32)>>,
     pub cut: bool,
     pub ops: u64,
+    /// Regions the engine stopped alone (RCUT): (root frame, or NONE when its records were
+    /// rolled back out of the stream; root proto id; why: 1 its op budget, 2 plumbing; ops it
+    /// had traced). Their open frames were unwound.
+    pub rcuts: Vec<(u32, u32, u8, u64)>,
     // replay state
     serial_frame: HashMap<u32, u32>,
     frame_open: Vec<bool>,
@@ -616,6 +620,14 @@ impl Graph {
                         }
                     }
                 }
+                14 => {
+                    let s = r.next() as u32;
+                    let ops = r.next();
+                    let proto = r.next() as u32;
+                    let rolled = (w0 >> 16) & 1 != 0;
+                    let f = if rolled { NONE } else { self.serial_frame.get(&s).copied().unwrap_or(NONE) };
+                    self.rcuts.push((f, proto, ((w0 >> 8) & 0xff) as u8, ops));
+                }
                 13 => {
                     let old = r.next();
                     let new = r.next();
@@ -718,6 +730,7 @@ impl Graph {
                 11 => r.i += 1,
                 12 => r.i += 2,
                 13 => r.i += 3,
+                14 => r.i += 3,
                 _ => break,
             }
         }

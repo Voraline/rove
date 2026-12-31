@@ -32,6 +32,25 @@
 //   UNWIND w0: 11; w1: serial (a frame left without its RETURN: an error)
 //   REBASE w0: 12; w1: serial; w2: new base address (PREPVARARGS moved the frame)
 //   RESTACK w0: 13; w1: old stack; w2: new stack; w3: size in bytes (a thread's stack moved)
+//   RCUT   w0: 14 | why<<8 | rolled<<16; w1: root serial; w2: ops; w3: root proto id (one region
+//          stopped, the run goes on; why 1: its op budget, 2: plumbing, no arithmetic, 3: the run's
+//          budgets (memory) would not hold it). rolled: its
+//          records were taken back out of the stream (nothing of it is left: it costs no memory),
+//          else its frames were UNWOUND just before
+//
+// Regions (envbudget): a frame is traced when its caller is (one region: an
+// invocation and everything it calls), else it starts a region of its own if
+// its closure has started fewer than K_CLOSURE and its proto fewer than
+// K_PROTO (a closure's first always). A region that uses up its own op budget,
+// or shows no arithmetic in its first PLUMB_OPS ops, stops alone (RCUT); new
+// calls start new regions. A region stopped while the newest one, with no other
+// region's records after its start, is rolled back: its records leave the stream
+// (what it interned, described or snapshotted is forgotten again; the moves and
+// frees that happened meanwhile are kept), so a cut costs the run's budgets
+// nothing. The run-wide budgets (traced ops, words) still stop everything (CUT):
+// they bound the memory; a region that would overflow them is cut (rolled back)
+// instead while it can be, and the run stops only when nearly full. A function
+// whose region was cut starts no more regions.
 
 extern "C" bool rove_envrecon_on = false; // some run records (lvmexecute.cpp checks it)
 static int rove_envrecon_runs = 0;
@@ -51,6 +70,21 @@ enum
     RK_UNWIND = 11,
     RK_REBASE = 12,
     RK_RESTACK = 13,
+    RK_RCUT = 14,
+};
+
+static const uint32_t K_CLOSURE = 16;
+static const uint32_t K_PROTO = 64;
+static const uint64_t PLUMB_OPS = 1 << 16;
+
+struct ReconRegion
+{
+    uint32_t root;
+    uint32_t proto; // the root's proto id
+    Closure* cl;    // the root's closure
+    bool alive;
+    uint64_t ops;
+    uint64_t arith; // arithmetic / bit / byte ops seen (the plumbing test)
 };
 
 enum
@@ -73,6 +107,8 @@ struct ReconFrame
     int pend_n;
     uint8_t pend;
     uint32_t fast_call; // RP_FAST: the CALL's pc
+    bool traced;
+    uint32_t region;
 };
 
 struct ReconThread
@@ -87,8 +123,10 @@ struct RoveRecon
 {
     bool on = false;
     bool cut = false;
-    uint64_t ops = 0;
-    uint64_t max_ops = 0;
+    uint64_t ops = 0;     // ops seen
+    uint64_t traced = 0;  // ops recorded
+    uint64_t max_ops = 0; // of traced
+    uint64_t region_ops = 0;
     size_t max_words = 0;
     uint64_t max_snap = 0;
     uint64_t snap_used = 0;
@@ -108,7 +146,35 @@ struct RoveRecon
     std::vector<Proto*> plist;
     std::unordered_set<const void*> objs;    // functions described, tables / buffers given out
     std::unordered_set<const void*> snapped; // tables snapshotted (or made in the trace)
+    std::vector<ReconRegion> regions;
+    std::unordered_map<const void*, uint32_t> starts; // closure / proto -> invocations that could start a region
+    uint32_t rcut = 0;
+    // Rollback of the newest region (mark_region): where its records start, and what
+    // it added since (undone on a rollback), and the records to keep (moves, frees).
+    uint32_t mark_region = UINT32_MAX;
+    bool mark_ok = false;
+    size_t mark = 0;
+    std::vector<const TString*> u_strs;
+    std::vector<const void*> u_objs;
+    std::vector<const void*> u_snapped;
+    size_t u_strbytes = 0;
+    uint64_t u_snapn = 0;
+    std::vector<uint64_t> replay;
 };
+
+// The last n words are not the marked region's (a move, a free, another region's
+// end): a rollback of it keeps them.
+static inline void recon_keep(RoveRecon* R, size_t n)
+{
+    if (R->mark_ok)
+        R->replay.insert(R->replay.end(), R->w.end() - n, R->w.end());
+}
+
+static inline void recon_obj_added(RoveRecon* R, const void* o)
+{
+    if (R->mark_ok)
+        R->u_objs.push_back(o);
+}
 
 static void recon_stop(RoveRecon* R, int why)
 {
@@ -121,6 +187,7 @@ static void recon_stop(RoveRecon* R, int why)
     R->strs.clear();
     R->objs.clear();
     R->snapped.clear();
+    R->starts.clear();
     R->th.clear();
     R->lastL = nullptr;
     R->lastT = nullptr;
@@ -141,6 +208,11 @@ static uint32_t recon_str(RoveRecon* R, TString* ts)
     size_t len = ts->len;
     size_t stored = len <= 65536 && R->str_used + len <= R->max_str ? len : 0;
     R->str_used += stored;
+    if (R->mark_ok)
+    {
+        R->u_strs.push_back(ts);
+        R->u_strbytes += stored;
+    }
     R->w.push_back(RK_STR | (uint64_t(id) << 32));
     R->w.push_back(uint64_t(len) | (uint64_t(stored) << 32));
     size_t nw = (stored + 7) / 8;
@@ -242,6 +314,7 @@ static void recon_val(RoveRecon* R, std::vector<uint64_t>& out, const TValue* o)
         b = uint64_t(uintptr_t(c));
         if (R->objs.insert(c).second)
         {
+            recon_obj_added(R, c);
             R->w.push_back(RK_FN | (uint64_t(c->isC) << 8) | (c->isC ? 0 : uint64_t(recon_proto(R, c->l.p)) << 32));
             R->w.push_back(b);
             R->w.push_back(c->isC ? uint64_t(uintptr_t(c->c.f)) : 0);
@@ -253,7 +326,8 @@ static void recon_val(RoveRecon* R, std::vector<uint64_t>& out, const TValue* o)
     case LUA_TTHREAD:
     case LUA_TBUFFER:
         b = uint64_t(uintptr_t(gcvalue(o)));
-        R->objs.insert(gcvalue(o));
+        if (R->objs.insert(gcvalue(o)).second)
+            recon_obj_added(R, gcvalue(o));
         if (o->tt == LUA_TBUFFER)
             a |= uint64_t(bufvalue(o)->len) << 32;
         break;
@@ -283,7 +357,10 @@ static void recon_snap(RoveRecon* R, const TValue* t)
     LuaTable* h = hvalue(t);
     if (!R->snapped.insert(h).second)
         return;
-    R->objs.insert(h);
+    if (R->mark_ok)
+        R->u_snapped.push_back(h);
+    if (R->objs.insert(h).second)
+        recon_obj_added(R, h);
     int sa = h->sizearray;
     int sn = h->node != &luaH_dummynode ? sizenode(h) : 0;
     if (R->snap_used + uint64_t(sa + sn) > R->max_snap || sa + sn > 65536)
@@ -318,6 +395,8 @@ static void recon_snap(RoveRecon* R, const TValue* t)
         n++;
     }
     R->snap_used += n;
+    if (R->mark_ok)
+        R->u_snapn += n;
     R->w.push_back(RK_SNAP | (uint64_t(n) << 32));
     R->w.push_back(uint64_t(uintptr_t(h)));
     R->w.push_back(uint64_t(uintptr_t(h->metatable)));
@@ -349,6 +428,7 @@ static void recon_close_uv(RoveRecon* R, lua_State* L, StkId level)
         R->w.push_back(RK_MOVEUV);
         R->w.push_back(uint64_t(uintptr_t(uv->v)));
         R->w.push_back(uint64_t(uintptr_t(&uv->u.value)));
+        recon_keep(R, 3);
     }
 }
 
@@ -413,15 +493,109 @@ static void recon_upref(RoveRecon* R, Closure* cl, int idx, const TValue** val, 
     }
 }
 
+// A frame no traced caller covers: does it start a region? Counts the
+// invocation either way (a closure's first always may).
+static bool recon_new_region(RoveRecon* R, Closure* cl, Proto* p, uint32_t* rg)
+{
+    uint32_t& cc = R->starts[cl];
+    uint32_t& pcn = R->starts[p];
+    bool ok = cc < K_CLOSURE && (pcn < K_PROTO || cc == 0);
+    if (cc < UINT32_MAX)
+        cc++;
+    if (pcn < UINT32_MAX)
+        pcn++;
+    if (!ok)
+        return false;
+    *rg = uint32_t(R->regions.size());
+    R->regions.push_back(ReconRegion{0, recon_proto(R, p), cl, true, 0, 0});
+    // The newest region can be rolled back (the one before cannot any more).
+    R->mark_region = *rg;
+    R->mark_ok = true;
+    R->mark = R->w.size();
+    R->u_strs.clear();
+    R->u_objs.clear();
+    R->u_snapped.clear();
+    R->u_strbytes = 0;
+    R->u_snapn = 0;
+    R->replay.clear();
+    return true;
+}
+
+// The newest region's records out of the stream again (recon_cut_region).
+static void recon_rollback(RoveRecon* R, ReconRegion& G)
+{
+    R->w.resize(R->mark);
+    for (const TString* t : R->u_strs)
+        R->strs.erase(t);
+    for (const void* o : R->u_objs)
+        R->objs.erase(o);
+    for (const void* o : R->u_snapped)
+        R->snapped.erase(o);
+    R->str_used -= std::min(R->str_used, R->u_strbytes);
+    R->snap_used -= std::min(R->snap_used, R->u_snapn);
+    R->w.insert(R->w.end(), R->replay.begin(), R->replay.end());
+    R->traced -= std::min(R->traced, G.ops);
+    R->mark_ok = false;
+    R->mark_region = UINT32_MAX;
+    R->u_strs.clear();
+    R->u_objs.clear();
+    R->u_snapped.clear();
+    R->replay.clear();
+}
+
+// Region `rg` stops (its budget, or plumbing): the frames of it on this thread
+// are left (UNWIND, innermost first), ones on other threads when next seen.
+static void recon_cut_region(RoveRecon* R, lua_State* L, ReconThread* T, uint32_t rg, int why)
+{
+    ReconRegion& G = R->regions[rg];
+    G.alive = false;
+    R->rcut++;
+    R->starts[G.cl] = K_CLOSURE; // it would run past again: its later calls start no region
+    bool rolled = R->mark_ok && R->mark_region == rg;
+    if (rolled)
+        recon_rollback(R, G);
+    size_t at = R->w.size();
+    for (size_t i = T->fr.size(); i-- > 0;)
+    {
+        ReconFrame& f = T->fr[i];
+        if (!f.traced || f.region != rg)
+            continue;
+        if (!rolled)
+        {
+            R->w.push_back(RK_UNWIND);
+            R->w.push_back(f.serial);
+        }
+        f.traced = false;
+        if (f.pend != RP_REBASE)
+            f.pend = RP_NONE;
+        CallInfo* fci = L->base_ci + f.depth;
+        if (fci <= L->ci)
+            fci->flags |= ROVE_CALLINFO_NORECON; // its ops dispatch untraced from here
+    }
+    R->w.push_back(RK_RCUT | (uint64_t(why) << 8) | (uint64_t(rolled ? 1 : 0) << 16));
+    R->w.push_back(G.root);
+    R->w.push_back(G.ops);
+    R->w.push_back(G.proto);
+    if (!rolled && R->mark_ok)
+        R->replay.insert(R->replay.end(), R->w.begin() + at, R->w.end());
+}
+
+static inline bool recon_arith_builtin(int bf)
+{
+    // math.*, bit32.*, string.byte / char, buffer reads and writes (LuauBuiltinFunction ids)
+    return (bf >= 2 && bf <= 39) || bf == 41 || bf == 42 || (bf >= 46 && bf <= 48) || bf == 55 || bf == 56 || bf == 59 || (bf >= 64 && bf <= 77);
+}
+
 extern "C" void rove_envlog_recon_op(lua_State* L, const Instruction* pc)
 {
     RoveEnvlog* E = L->global->rovepins;
     if (!E || !E->active || !E->recon || !E->recon->on)
         return;
     RoveRecon* R = E->recon;
-    if (++R->ops > R->max_ops || R->w.size() > R->max_words)
+    R->ops++;
+    if (R->w.size() > R->max_words + (R->max_words >> 4))
     {
-        recon_stop(R, 1);
+        recon_stop(R, 1); // (records no region can take back)
         return;
     }
     ReconThread* T = recon_thread(R, L);
@@ -431,6 +605,7 @@ extern "C" void rove_envlog_recon_op(lua_State* L, const Instruction* pc)
         R->w.push_back(uint64_t(uintptr_t(T->stack)));
         R->w.push_back(uint64_t(uintptr_t(L->stack)));
         R->w.push_back(uint64_t(T->stacksize) * sizeof(TValue));
+        recon_keep(R, 4);
         T->stack = L->stack;
         T->stacksize = L->stacksize;
     }
@@ -446,8 +621,13 @@ extern "C" void rove_envlog_recon_op(lua_State* L, const Instruction* pc)
         ReconFrame& f = T->fr.back();
         if (f.depth > depth)
         {
-            R->w.push_back(RK_UNWIND);
-            R->w.push_back(f.serial);
+            if (f.traced)
+            {
+                R->w.push_back(RK_UNWIND);
+                R->w.push_back(f.serial);
+                if (f.region != R->mark_region)
+                    recon_keep(R, 2);
+            }
             T->fr.pop_back();
             continue;
         }
@@ -457,13 +637,21 @@ extern "C" void rove_envlog_recon_op(lua_State* L, const Instruction* pc)
             {
                 f.pend = RP_NONE;
                 f.boff = boff;
-                R->w.push_back(RK_REBASE);
-                R->w.push_back(f.serial);
-                R->w.push_back(uint64_t(uintptr_t(L->base)));
+                if (f.traced)
+                {
+                    R->w.push_back(RK_REBASE);
+                    R->w.push_back(f.serial);
+                    R->w.push_back(uint64_t(uintptr_t(L->base)));
+                }
                 break;
             }
-            R->w.push_back(RK_UNWIND);
-            R->w.push_back(f.serial);
+            if (f.traced)
+            {
+                R->w.push_back(RK_UNWIND);
+                R->w.push_back(f.serial);
+                if (f.region != R->mark_region)
+                    recon_keep(R, 2);
+            }
             T->fr.pop_back();
             continue;
         }
@@ -471,18 +659,37 @@ extern "C" void rove_envlog_recon_op(lua_State* L, const Instruction* pc)
     }
     if (T->fr.empty() || T->fr.back().depth < depth)
     {
+        ReconFrame* up = T->fr.empty() ? nullptr : &T->fr.back();
+        bool inherit = up && up->traced && R->regions[up->region].alive;
+        if (!inherit && (R->traced >= R->max_ops - (R->max_ops >> 4) || R->w.size() >= R->max_words - (R->max_words >> 4)))
+        {
+            // Nearly full: no room for another region (the trace stops, its hook with it).
+            recon_stop(R, 1);
+            return;
+        }
+        uint32_t rg = inherit ? up->region : 0;
+        bool tr = inherit || recon_new_region(R, cl, p, &rg);
         ReconFrame nf;
+        nf.traced = tr;
+        nf.region = rg;
         nf.depth = depth;
         nf.cl = cl;
         nf.base = L->base;
         nf.boff = boff;
-        nf.serial = R->next_serial++;
+        nf.serial = tr ? R->next_serial++ : 0;
         nf.pend = RP_NONE;
         nf.pend_pc = 0;
         nf.pend_ra = 0;
         nf.pend_n = 0;
         nf.fast_call = 0;
-        uint32_t parent = T->fr.empty() ? 0 : T->fr.back().serial;
+        if (!tr)
+        {
+            T->fr.push_back(nf);
+            goto frame_known;
+        }
+        if (!inherit)
+            R->regions[rg].root = nf.serial;
+        uint32_t parent = inherit ? up->serial : 0;
         int nargs = p->numparams;
         if (p->is_vararg && ipc == 0)
             nargs = int(L->top - L->base);
@@ -502,12 +709,84 @@ extern "C" void rove_envlog_recon_op(lua_State* L, const Instruction* pc)
         R->w.insert(R->w.end(), R->sc.begin(), R->sc.end());
         T->fr.push_back(nf);
     }
+frame_known:
     ReconFrame& F = T->fr.back();
-    if (F.pend != RP_NONE)
-        recon_flush_pending(R, L, F, ipc);
-
     Instruction insn = *pc;
     uint8_t op = uint8_t(LUAU_INSN_OP(insn));
+    if (F.traced && !R->regions[F.region].alive)
+    {
+        // its region stopped while another thread ran
+        R->w.push_back(RK_UNWIND);
+        R->w.push_back(F.serial);
+        recon_keep(R, 2);
+        F.traced = false;
+        if (F.pend != RP_REBASE)
+            F.pend = RP_NONE;
+    }
+    if (!F.traced)
+    {
+        // Not recorded; the frame is still followed (depth, rebase), and upvalues it
+        // closes still move (a traced closure may have written them). Its other ops
+        // dispatch past this hook from now on (lvmexecute.cpp kHookRecon).
+        ci->flags |= ROVE_CALLINFO_NORECON;
+        if (op == LOP_PREPVARARGS)
+            F.pend = RP_REBASE;
+        else if (op == LOP_CLOSEUPVALS)
+            recon_close_uv(R, L, L->base + LUAU_INSN_A(insn));
+        else if (op == LOP_RETURN)
+        {
+            recon_close_uv(R, L, L->base);
+            T->fr.pop_back();
+        }
+        return;
+    }
+    if (F.pend != RP_NONE)
+        recon_flush_pending(R, L, F, ipc);
+    {
+        if (R->mark_ok && F.region != R->mark_region)
+            R->mark_ok = false; // another region's records follow the mark
+        ReconRegion& G = R->regions[F.region];
+        R->traced++;
+        G.ops++;
+        if (op >= LOP_ADD && op <= LOP_POWK)
+            G.arith++;
+        else if (op == LOP_IDIV || op == LOP_IDIVK || op == LOP_SUBRK || op == LOP_DIVRK || op == LOP_MINUS)
+            G.arith++;
+        else if ((op == LOP_FASTCALL || op == LOP_FASTCALL1 || op == LOP_FASTCALL2 || op == LOP_FASTCALL2K || op == LOP_FASTCALL3) &&
+                 recon_arith_builtin(LUAU_INSN_A(insn)))
+            G.arith++;
+        else if (op == LOP_CALL)
+        {
+            // a builtin on a number (bit32 through a table, a VM's builtin calls)
+            StkId fa = L->base + LUAU_INSN_A(insn);
+            if (ttisfunction(fa) && clvalue(fa)->isC && LUAU_INSN_B(insn) != 1 && fa + 1 < L->top && ttisnumber(fa + 1))
+                G.arith++;
+        }
+        int why = G.ops > R->region_ops ? 1 : (G.ops == PLUMB_OPS && G.arith * 1024 < PLUMB_OPS) ? 2 : 0;
+        if (!why && (R->traced > R->max_ops || R->w.size() > R->max_words))
+        {
+            if (!(R->mark_ok && R->mark_region == F.region))
+            {
+                recon_stop(R, 1); // the run's budget, and this region cannot be taken back
+                return;
+            }
+            why = 3;
+        }
+        if (why)
+        {
+            recon_cut_region(R, L, T, F.region, why);
+            // this op is not recorded; the rest of the frame is followed untraced
+            if (op == LOP_RETURN)
+            {
+                recon_close_uv(R, L, L->base);
+                T->fr.pop_back();
+            }
+            else if (op == LOP_PREPVARARGS)
+                F.pend = RP_REBASE;
+            return;
+        }
+    }
+
     uint32_t aux = (ipc + 1 < uint32_t(p->sizecode)) ? pc[1] : 0;
     StkId base = L->base;
     int A = LUAU_INSN_A(insn), B = LUAU_INSN_B(insn), C = LUAU_INSN_C(insn);
@@ -828,20 +1107,24 @@ static void recon_freeobj(RoveRecon* R, GCObject* o)
             return;
         R->w.push_back(RK_FREE | (1u << 8) | (uint64_t(it->second) << 32));
         R->w.push_back(uint64_t(uintptr_t(o)));
+        recon_keep(R, 2);
         R->strs.erase(it);
         return;
     }
+    if (o->gch.tt == LUA_TFUNCTION)
+        R->starts.erase(o);
     if (R->objs.erase(o))
     {
         R->snapped.erase(o);
         R->w.push_back(RK_FREE);
         R->w.push_back(uint64_t(uintptr_t(o)));
+        recon_keep(R, 2);
     }
 }
 
-// Starts recording (rove_envlog_begin has run). Budgets: ops, stream words,
-// snapshot entries, string bytes.
-extern "C" void rove_envlog_recon_config(lua_State* L, uint64_t max_ops, uint64_t max_words, uint64_t max_snap, uint64_t max_str)
+// Starts recording (rove_envlog_begin has run). Budgets: traced ops, stream
+// words, snapshot entries, string bytes (the run's); ops of one region.
+extern "C" void rove_envlog_recon_config(lua_State* L, uint64_t max_ops, uint64_t max_words, uint64_t max_snap, uint64_t max_str, uint64_t region_ops)
 {
     RoveEnvlog* E = L->global->rovepins;
     if (!E || E->recon)
@@ -851,6 +1134,10 @@ extern "C" void rove_envlog_recon_config(lua_State* L, uint64_t max_ops, uint64_
     R->max_words = size_t(max_words);
     R->max_snap = max_snap;
     R->max_str = size_t(max_str);
+    R->region_ops = region_ops ? region_ops : max_ops;
+    // The whole stream's room at once (untouched pages cost nothing): growing it
+    // copied it, and the copy doubled the peak.
+    R->w.reserve(size_t(max_words) + (size_t(max_words) >> 4) + (size_t(1) << 20));
     R->on = true;
     E->recon = R;
     rove_envrecon_runs++;
@@ -861,8 +1148,11 @@ struct RoveReconOut
 {
     const uint64_t* w;
     size_t n;
-    uint64_t ops;
+    uint64_t ops; // traced
     uint8_t cut;
+    uint64_t seen;    // ops the script ran while the trace was on
+    uint32_t regions; // started
+    uint32_t rcut;    // stopped alone
 };
 
 // Stops recording and appends the proto records; the stream stays valid
@@ -918,8 +1208,11 @@ extern "C" void rove_envlog_recon_take(lua_State* L, RoveReconOut* out)
     }
     out->w = R->w.data();
     out->n = R->w.size();
-    out->ops = R->ops;
+    out->ops = R->traced;
     out->cut = R->cut ? 1 : 0;
+    out->seen = R->ops;
+    out->regions = uint32_t(R->regions.size());
+    out->rcut = R->rcut;
 }
 
 static void recon_free(RoveEnvlog* E)

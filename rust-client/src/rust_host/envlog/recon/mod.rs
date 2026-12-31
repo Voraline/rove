@@ -15,6 +15,7 @@ pub(crate) mod emit;
 pub(crate) mod graph;
 pub(crate) mod lift;
 pub(crate) mod roll;
+pub(crate) mod stats;
 pub(crate) mod structure;
 pub(crate) mod verify;
 #[cfg(test)]
@@ -34,21 +35,34 @@ use crate::envlog::crypto::ReconAlg;
 struct ReconOut {
     w: *const u64,
     n: usize,
+    /// traced
     ops: u64,
     cut: u8,
+    /// ops that reached the hook (untraced frames: only those it still follows)
+    #[allow(dead_code)]
+    seen: u64,
+    regions: u32,
+    rcut: u32,
 }
 
 unsafe extern "C-unwind" {
-    fn rove_envlog_recon_config(state: *mut mlua::ffi::lua_State, max_ops: u64, max_words: u64, max_snap: u64, max_str: u64);
+    fn rove_envlog_recon_config(state: *mut mlua::ffi::lua_State, max_ops: u64, max_words: u64, max_snap: u64, max_str: u64, region_ops: u64);
     fn rove_envlog_recon_take(state: *mut mlua::ffi::lua_State, out: *mut ReconOut);
     fn rove_envlog_recon_free(state: *mut mlua::ffi::lua_State);
 }
 
-/// Budgets (normal; deep is 8x).
-const OPS: u64 = 1_500_000;
-const WORDS: u64 = 12_000_000;
+/// Budgets (normal; deep is 8x, its stream words 4x: they are the memory).
+/// OPS / WORDS are the run's (traced ops; a cut stops the trace), REGION one
+/// region's (an invocation and what it calls; a cut ends only that region).
+const OPS: u64 = 2_000_000;
+const WORDS: u64 = 16_000_000;
+const REGION: u64 = 1_000_000;
 const SNAP: u64 = 1_000_000;
 const STR: u64 = 8 << 20;
+/// Region-starting invocations traced per closure (C side K_CLOSURE) and the
+/// plumbing test's length (PLUMB_OPS): for the notes.
+const K_CLOSURE: u32 = 16;
+const PLUMB_OPS: u64 = 1 << 16;
 const MAX_ALGS: usize = 6;
 
 pub(crate) fn wanted(mode: &str, recon: &str, source_len: usize) -> Option<u64> {
@@ -64,14 +78,28 @@ pub(crate) fn wanted(mode: &str, recon: &str, source_len: usize) -> Option<u64> 
 /// Starts the trace (after rove_envlog_begin).
 pub(crate) fn start(lua: &Lua, mult: u64) {
     MULT.with(|m| m.set(mult));
+    let (ops, words, region) = budgets(mult);
     unsafe {
-        let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_config(state, OPS * mult, WORDS * mult, SNAP * mult, STR * mult));
+        let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_config(state, ops, words, SNAP * mult, STR * mult, region));
     }
+}
+
+/// (run ops, run words, region ops) for a multiplier; ROVE_RECON_BUDGET="ops,words,region" overrides (measurement).
+fn budgets(mult: u64) -> (u64, u64, u64) {
+    let wm = if mult > 1 { mult / 2 } else { 1 };
+    let mut b = (OPS * mult, WORDS * wm, REGION * mult);
+    if let Ok(v) = std::env::var("ROVE_RECON_BUDGET") {
+        let x: Vec<u64> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        if x.len() == 3 {
+            b = (x[0], x[1], x[2]);
+        }
+    }
+    b
 }
 
 /// The run ends: rebuilds what it can. `names`: closure address -> name.
 pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(&[u8]) -> bool) -> (Vec<ReconAlg>, Option<String>) {
-    let mut out = ReconOut { w: std::ptr::null(), n: 0, ops: 0, cut: 0 };
+    let mut out = ReconOut { w: std::ptr::null(), n: 0, ops: 0, cut: 0, seen: 0, regions: 0, rcut: 0 };
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_take(state, &mut out));
     }
@@ -81,35 +109,93 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
         }
         return (Vec::new(), None);
     }
-    let words: Vec<u64> = unsafe { std::slice::from_raw_parts(out.w, out.n) }.to_vec();
+    let cnames: HashMap<u64, String> = names.iter().map(|(k, v)| (*k as u64, v.clone())).collect();
+    let t0 = Instant::now();
+    let mult = MULT.with(|m| m.get()).max(1);
+    set_deadline(mult);
+    let mut g = Graph::new(cnames);
+    {
+        // Read in place (a copy of the stream doubled the peak memory); freed right after.
+        let words: &[u64] = unsafe { std::slice::from_raw_parts(out.w, out.n) };
+        stats::dump(words, out.ops, out.cut);
+        g.build(words);
+    }
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_free(state));
     }
-    let cnames: HashMap<u64, String> = names.iter().map(|(k, v)| (*k as u64, v.clone())).collect();
-    let t0 = Instant::now();
-    set_deadline(MULT.with(|m| m.get()).max(1));
-    let mut g = Graph::new(cnames);
-    g.build(&words);
-    drop(words);
+    stats::graph("built", &g, t0.elapsed().as_millis());
     DROPPED.with(|d| d.set(0));
+    LARGE.with(|d| d.borrow_mut().clear());
     let mut algs = reconstruct(&g, secret);
     let dropped = DROPPED.with(|d| d.get());
+    stats::graph("done", &g, t0.elapsed().as_millis());
     let late = over();
     DEADLINE.with(|d| d.set(None));
-    let note = if late {
-        Some(format!(
-            "reconstruction: its time ran out ({} ms{}; the run's other logging is complete); what is shown was rebuilt in time",
-            t0.elapsed().as_millis(),
-            if out.cut != 0 { format!(", and the trace stopped after {} ops", out.ops) } else { String::new() }
-        ))
-    } else if out.cut != 0 {
-        Some(format!(
-            "reconstruction trace: its budget ran out after {} ops (rerun with trace \"deep\" for 8x); what ran later was not rebuilt ({} ms)",
-            out.ops,
-            t0.elapsed().as_millis()
-        ))
-    } else {
+    let (run_ops, run_words, region_ops) = budgets(mult);
+    let deep = if mult > 1 { String::new() } else { " (rerun with trace \"deep\" for 8x)".to_string() };
+    let mut parts: Vec<String> = Vec::new();
+    if late {
+        parts.push(format!("its time ran out ({} ms; the run's other logging is complete): what is shown was rebuilt in time", t0.elapsed().as_millis()));
+    }
+    // Functions whose own trace stopped (the rest of the run was still traced).
+    let mut big: Vec<(String, u32, u64)> = Vec::new(); // (name, calls, most ops)
+    let mut full: Vec<(String, u32, u64)> = Vec::new();
+    let mut plumb = 0u32;
+    for (_f, proto, why, ops) in &g.rcuts {
+        if *why == 2 {
+            plumb += 1;
+            continue;
+        }
+        let n = proto_label(&g, *proto);
+        let list = if *why == 3 { &mut full } else { &mut big };
+        match list.iter_mut().find(|b| b.0 == n) {
+            Some(b) => {
+                b.1 += 1;
+                b.2 = b.2.max(*ops);
+            }
+            None => list.push((n, 1, *ops)),
+        }
+    }
+    if !big.is_empty() {
+        let shown: Vec<String> = big
+            .iter()
+            .take(6)
+            .map(|(n, c, _)| if *c > 1 { format!("{n} ({c} calls)") } else { n.clone() })
+            .collect();
+        let more = if big.len() > 6 { format!(" and {} more", big.len() - 6) } else { String::new() };
+        parts.push(format!(
+            "not rebuilt in full, a call ran past the {} ops one call may trace{deep}: {}{more}; what they called after that was traced on its own",
+            thousands(region_ops),
+            shown.join(", ")
+        ));
+    }
+    if !full.is_empty() {
+        let shown: Vec<String> = full.iter().take(6).map(|(n, _, o)| format!("{n} (at {} ops)", thousands(*o))).collect();
+        let more = if full.len() > 6 { format!(" and {} more", full.len() - 6) } else { String::new() };
+        parts.push(format!("not rebuilt, the trace's memory ({} MB) was full while they ran{deep}: {}{more}", run_words * 8 >> 20, shown.join(", ")));
+    }
+    if plumb > 0 {
+        parts.push(format!("{plumb} call(s) not traced past their first {} ops: no arithmetic there (tables, UI, plumbing)", thousands(PLUMB_OPS)));
+    }
+    LARGE.with(|l| {
+        let l = l.borrow();
+        if !l.is_empty() {
+            let shown: Vec<String> = l.iter().take(6).map(|(n, s)| format!("{n} ({} statements)", thousands(*s as u64))).collect();
+            parts.push(format!("not rebuilt, too large to write out (over {} statements: an interpreter or a recursion written out): {}", thousands(MAX_STMTS as u64), shown.join(", ")));
+        }
+    });
+    if out.cut != 0 {
+        parts.push(format!(
+            "the run's trace budget (its memory: {} ops, {} MB of records) ran out after {} traced ops{deep}: functions first called later were not traced",
+            thousands(run_ops),
+            run_words * 8 >> 20,
+            thousands(out.ops)
+        ));
+    }
+    let note = if parts.is_empty() {
         None
+    } else {
+        Some(format!("reconstruction ({} ms; {} ops traced in {} call(s), the first {K_CLOSURE} of each function and what they called): {}", t0.elapsed().as_millis(), thousands(out.ops), thousands(out.regions as u64), parts.join("; ")))
     };
     algs.truncate(MAX_ALGS);
     let note = match (note, dropped) {
@@ -128,7 +214,39 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
 /// Lifted statements past which a function is not rebuilt (see rebuild).
 const MAX_STMTS: usize = 12_000;
 
+/// "12,345"
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut o = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            o.push(',');
+        }
+        o.push(c);
+    }
+    o
+}
+
+/// A frame's function as the notes name it.
+fn frame_label(g: &Graph, f: u32) -> String {
+    proto_label(g, g.frames.get(f as usize).map(|x| x.proto).unwrap_or(0))
+}
+
+/// (proto 1 is the first one the trace saw: the script's main chunk)
+fn proto_label(g: &Graph, proto: u32) -> String {
+    let p = g.protos.get(&proto);
+    match (p.and_then(|p| p.name.clone()), p.map(|p| p.line)) {
+        (None, _) if proto == 1 => "the script's main chunk".to_string(),
+        (Some(n), Some(l)) if l > 0 => format!("{n} (L{l})"),
+        (Some(n), _) => n,
+        (None, Some(l)) if l > 0 => format!("the function at L{l}"),
+        _ => "a function".to_string(),
+    }
+}
+
 thread_local! {
+    /// Candidates not rebuilt for their size: (name, statements).
+    static LARGE: std::cell::RefCell<Vec<(String, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     static DROPPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static MULT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
@@ -550,6 +668,13 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         if std::env::var("ROVE_RECON_DEBUG").is_ok() {
             eprintln!("recon: {} statements, over {MAX_STMTS}: not rebuilt", lf0.stmts.len());
         }
+        let n = frame_label(g, root);
+        LARGE.with(|l| {
+            let mut l = l.borrow_mut();
+            if !l.iter().any(|x| x.0 == n) {
+                l.push((n, lf0.stmts.len()));
+            }
+        });
         return None;
     }
     let root_name = emit::sanitize(&fn_name(g, root).unwrap_or_else(|| match g.proto_of_frame(root) {
