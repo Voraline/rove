@@ -281,6 +281,7 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
     // Candidates: frames with parameters whose data feeds crypto-ish ops.
     let mut per_closure: HashMap<u32, u32> = HashMap::new();
     let mut cands: Vec<Cand> = Vec::new();
+    let mut qual: HashSet<u32> = HashSet::new();
     let mut work: u64 = 0;
     for (fi, f) in g.frames.iter().enumerate() {
         if over() {
@@ -294,6 +295,25 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
                 eprintln!("recon: frame {fi} {:?} skipped: first {} last {} rets {}", fn_name(g, fi as u32), f.first, f.last, f.rets.is_some());
             }
             continue;
+        }
+        // Inside a frame that already qualified: it can only be covered by that root (the
+        // roots are the outermost candidates), so it is not lifted for its score (a
+        // recursive loader lifted its whole subtree once per level).
+        {
+            let mut p = f.parent;
+            let mut d = 0;
+            let mut inside = false;
+            while p != NONE && d < 256 {
+                if qual.contains(&p) {
+                    inside = true;
+                    break;
+                }
+                p = g.frames[p as usize].parent;
+                d += 1;
+            }
+            if inside {
+                continue;
+            }
         }
         let k = per_closure.entry(f.closure).or_insert(0);
         if *k >= 8 {
@@ -323,6 +343,7 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
         }
         if lf.score >= 8 && useful {
             cands.push(Cand { frame: fi as u32, score: lf.score, size });
+            qual.insert(fi as u32);
         }
     }
     // Roots: the outermost candidates.
