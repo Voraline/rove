@@ -403,3 +403,97 @@ fn normal_cut_hints_deep() {
     assert_eq!(c.recon_hint.as_deref(), Some("deep"));
     assert!(c.recon_report.is_empty());
 }
+
+/// The interrupt yields before a CALL or a RETURN and the op runs again on resume: recorded
+/// once (a CALL's pending results flushed with its callee and arguments, or a phantom call after
+/// a RETURN, made RC4 in the interpreter form flip between verified and partial run to run).
+/// Here a slice of 1 ms yields at hundreds of ops; the reconstruction must be the one of a run
+/// that never yields.
+#[test]
+fn interrupt_rerun_records_once() {
+    let src = r#"
+local function byte(s, i) return string.byte(s, i) end
+local function swap(S, a, b) S[a], S[b] = S[b], S[a] end
+local function rc4(key, data)
+	local S = {}
+	for i = 0, 255 do S[i] = i end
+	local j = 0
+	for i = 0, 255 do
+		j = (j + S[i] + byte(key, i % #key + 1)) % 256
+		swap(S, i, j)
+	end
+	local i, out = 0, {}
+	j = 0
+	for n = 1, #data do
+		i = (i + 1) % 256
+		j = (j + S[i]) % 256
+		swap(S, i, j)
+		out[n] = string.char(bit32.bxor(byte(data, n), S[(S[i] + S[j]) % 256]))
+	end
+	return table.concat(out)
+end
+local acc = 0
+for r = 1, 40 do
+	acc = acc + #rc4("Key" .. r, string.rep("Plaintext", 20))
+end
+print(acc)
+"#;
+    let sliced = |slice_ms: u64| -> EnvLog {
+        let mut s = session();
+        let id = format!("r{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let options = json!({"run": id, "script_name": "test.lua", "mode": "sandbox", "idle_seconds": 600});
+        let reply = command(&mut s, json!({"op":"execute","source":src,"timeout_ms":slice_ms,"resume_across_frames":true,"envlog":options}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let job = reply["job_id"].as_u64();
+        let mut done = reply["completed"] == true;
+        let mut polls = 0;
+        while !done && polls < 200_000 {
+            let r = command(&mut s, json!({"op":"poll","timeout_ms":slice_ms}));
+            done = r["completed_jobs"].as_array().is_some_and(|rows| rows.iter().any(|x| x["job_id"].as_u64() == job));
+            polls += 1;
+        }
+        assert!(done, "the script did not finish in {polls} polls");
+        assert!(slice_ms > 100 || polls > 20, "only {polls} slices: nothing was preempted");
+        for _ in 0..3 {
+            command(&mut s, json!({"op":"poll"}));
+        }
+        let lua = s.test_lua().expect("vm");
+        super::super::stop(lua, "stopped");
+        super::super::finished_log(&id).expect("finished log")
+    };
+    // (a debug build rebuilds 8 RC4 calls in more than the default 2.5 s)
+    let old = std::env::var("ROVE_RECON_MS").ok();
+    unsafe { std::env::set_var("ROVE_RECON_MS", "60000") };
+    // The trace's own counts (ROVE_RECON_STATS): the same frames and records either way.
+    let dir = std::env::temp_dir().join(format!("rove-recon-rerun-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let stats = |name: &str| -> Json {
+        let t = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        t.lines().filter_map(|l| serde_json::from_str::<Json>(l).ok()).find(|j| j.get("kinds").is_some()).unwrap_or(Json::Null)
+    };
+    unsafe { std::env::set_var("ROVE_RECON_STATS", dir.join("whole")) };
+    let whole = sliced(2000);
+    unsafe { std::env::set_var("ROVE_RECON_STATS", dir.join("cut")) };
+    let cut = sliced(1);
+    unsafe { std::env::remove_var("ROVE_RECON_STATS") };
+    let (sw, sc) = (stats("whole"), stats("cut"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let kind = |j: &Json, k: u64| j["kinds"].as_array().and_then(|v| v.iter().find(|x| x[0].as_u64() == Some(k))).and_then(|x| x[1][0].as_u64()).unwrap_or(0);
+    assert!(sw["frames"].as_u64().is_some_and(|f| f > 1000), "{sw}");
+    assert_eq!(sw["frames"], sc["frames"], "phantom frames after a RETURN ran again");
+    // (ops and their results: the run with 50-odd preemptions records a couple more, from the
+    // host's slicing; recording the re-run ops again was 80 more)
+    let (ow, oc, pw, pc) = (kind(&sw, 2), kind(&sc, 2), kind(&sw, 3), kind(&sc, 3));
+    assert!(oc >= ow && oc - ow <= 8 && pc >= pw && pc - pw <= 8, "ops {ow} -> {oc}, results {pw} -> {pc}");
+    match old {
+        Some(v) => unsafe { std::env::set_var("ROVE_RECON_MS", v) },
+        None => unsafe { std::env::remove_var("ROVE_RECON_MS") },
+    }
+    let (a, b) = (recon_text(&whole), recon_text(&cut));
+    let rc4 = |log: &EnvLog| log.crypto.as_ref().and_then(|c| c.recon.iter().find(|a| a.name == "rc4").map(|a| a.status.clone()));
+    assert_eq!(rc4(&whole).as_deref(), Some("verified"), "{a}");
+    assert_eq!(rc4(&cut).as_deref(), Some("verified"), "{b}");
+    // (the timing lines differ; the rebuilt code must not)
+    let code = |t: &str| t.lines().filter(|l| !l.starts_with("reconstruction") && !l.contains(" ms")).collect::<Vec<_>>().join("\n");
+    assert_eq!(code(&a), code(&b));
+}

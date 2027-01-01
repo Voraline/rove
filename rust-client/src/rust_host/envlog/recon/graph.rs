@@ -689,6 +689,12 @@ impl Graph {
                         self.shadow.remove(&a);
                         self.shadow.insert(a - old + new, n);
                     }
+                    // (an open upvalue lives in the stack: its location moved too)
+                    let locs: Vec<(u64, u32)> = self.loc_ids.iter().filter(|(a, _)| **a >= old && **a < old + size).map(|(a, l)| (*a, *l)).collect();
+                    for (a, l) in locs {
+                        self.loc_ids.remove(&a);
+                        self.loc_ids.insert(a - old + new, l);
+                    }
                     for f in self.frames.iter_mut() {
                         if f.base >= old && f.base < old + size {
                             f.base = f.base - old + new;

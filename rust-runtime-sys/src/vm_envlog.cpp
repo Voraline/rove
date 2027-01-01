@@ -1704,6 +1704,8 @@ extern "C" void rove_envlog_preempted(lua_State* L)
     Proto* p = clvalue(L->ci->func)->l.p;
     if (!pc || pc <= p->code || pc > p->code + p->sizecode)
         return;
+    if (E->recon)
+        recon_preempted(E->recon, L);
     if (LUAU_INSN_OP(pc[-1]) == LOP_CALL)
     {
         t->skip_pc = pc - 1;

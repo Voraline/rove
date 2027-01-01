@@ -163,6 +163,12 @@ struct ReconThread
     TValue* stack;
     int stacksize;
     std::vector<ReconFrame> fr;
+    // The host preempted the thread in the interrupt before an op (VM_INTERRUPT: CALL, RETURN,
+    // a loop's back edge): the resume runs that op again. It was recorded before the yield.
+    bool rerun = false;
+    int rerun_depth = 0;
+    uint32_t rerun_pc = 0;
+    Closure* rerun_cl = nullptr;
 };
 
 struct RoveRecon
@@ -180,6 +186,7 @@ struct RoveRecon
     size_t str_used = 0;
     uint32_t next_serial = 1;
     uint32_t next_tid = 1;
+    uint32_t th_rerun = 0; // threads with ReconThread::rerun set
     uint32_t next_str = 1;
     std::vector<uint64_t> w;
     std::vector<uint64_t> sc;  // values of the record being built
@@ -283,6 +290,7 @@ static void recon_stop(RoveRecon* R, int why)
     R->snapped.clear();
     R->starts.clear();
     R->th.clear();
+    R->th_rerun = 0;
     R->lastL = nullptr;
     R->lastT = nullptr;
     if (--rove_envrecon_runs <= 0)
@@ -495,6 +503,43 @@ static void recon_snap(RoveRecon* R, const TValue* t)
     R->w.push_back(uint64_t(uintptr_t(h)));
     R->w.push_back(uint64_t(uintptr_t(h->metatable)));
     R->w.insert(R->w.end(), R->ssc.begin(), R->ssc.end());
+}
+
+static ReconThread* recon_thread(RoveRecon* R, lua_State* L);
+
+// The op at `pc` is the one the thread was preempted before (see ReconThread::rerun): not
+// recorded again (a CALL's pending results would be flushed with its callee and arguments, a
+// RETURN would pop its frame twice and start a phantom one, a loop's back edge would count an
+// iteration twice). The mark goes at the thread's first op after the resume either way.
+static bool recon_rerun(RoveRecon* R, lua_State* L, const Instruction* pc)
+{
+    auto it = R->th.find(L);
+    if (it == R->th.end() || !it->second.rerun)
+        return false;
+    ReconThread& T = it->second;
+    T.rerun = false;
+    R->th_rerun--;
+    CallInfo* ci = L->ci;
+    return int(ci - L->base_ci) == T.rerun_depth && clvalue(ci->func) == T.rerun_cl && uint32_t(pc - T.rerun_cl->l.p->code) == T.rerun_pc;
+}
+
+// The host preempts L in its interrupt (rove_envlog_preempted): VM_INTERRUPT advanced savedpc
+// past the op it runs before, and moves it back when the yield goes through.
+static void recon_preempted(RoveRecon* R, lua_State* L)
+{
+    if (!R->on || L->ci == L->base_ci || !ttisfunction(L->ci->func) || clvalue(L->ci->func)->isC)
+        return;
+    Closure* cl = clvalue(L->ci->func);
+    const Instruction* pc = L->ci->savedpc;
+    if (!pc || pc <= cl->l.p->code || pc > cl->l.p->code + cl->l.p->sizecode)
+        return;
+    ReconThread* T = recon_thread(R, L);
+    if (!T->rerun)
+        R->th_rerun++;
+    T->rerun = true;
+    T->rerun_depth = int(L->ci - L->base_ci);
+    T->rerun_cl = cl;
+    T->rerun_pc = uint32_t(pc - 1 - cl->l.p->code);
 }
 
 static ReconThread* recon_thread(RoveRecon* R, lua_State* L)
@@ -870,6 +915,8 @@ extern "C" void rove_envlog_recon_op(lua_State* L, const Instruction* pc)
     if (!E || !E->active || !E->recon || !E->recon->on)
         return;
     RoveRecon* R = E->recon;
+    if (R->th_rerun && recon_rerun(R, L, pc))
+        return;
     R->ops++;
     if (R->spill && R->w.size() >= R->chunk_words)
         recon_handoff(R);
