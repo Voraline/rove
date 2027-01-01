@@ -210,3 +210,28 @@ fn reconstruction_fits_in_the_run_time_left() {
     assert!(super::recon::over(), "300 ms, not 2.5 s");
     assert!(super::recon::set_deadline(8, Duration::from_secs(5)), "deep (20 s) within 5 s left");
 }
+
+/// #31: a run without the data trace records no reconstruction trace (it is reported only in the
+/// crypto section, which such a run does not have); with the data trace it does.
+#[test]
+fn no_data_trace_no_reconstruction_trace() {
+    unsafe extern "C" {
+        static rove_envrecon_on: bool;
+    }
+    let on = || unsafe { std::ptr::read_volatile(&raw const rove_envrecon_on) };
+    for (trace, want) in [("off", false), ("normal", true)] {
+        let mut s = session();
+        let id = format!("g4r{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let src = "local x = 0 for i = 1, 100 do x = bit32.bxor(x, i) end print(x)";
+        let reply = command(&mut s, json!({"op":"execute","source":src,"timeout_ms":2000,"resume_across_frames":true,
+            "envlog":{"run": id, "script_name": "test.lua", "mode": "sandbox", "idle_seconds": 600, "trace": trace}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        command(&mut s, json!({"op":"poll"}));
+        assert_eq!(on(), want, "trace {trace}");
+        let lua = s.test_lua().expect("vm");
+        super::stop(lua, "stopped");
+        let log = super::finished_log(&id).expect("finished log");
+        assert_eq!(log.crypto.is_some(), want, "trace {trace}");
+        assert!(!on(), "the run's end stops it");
+    }
+}

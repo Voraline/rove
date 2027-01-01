@@ -472,6 +472,11 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
     if !matches!(opts.trace.as_str(), "off" | "normal" | "deep") {
         opts.trace = "normal".into();
     }
+    // No data trace, no reconstruction: what it rebuilds is reported in the crypto section, which
+    // a run without the data trace does not have (its trace cost the run for nothing, envteam2 #31).
+    if opts.trace == "off" {
+        opts.recon = "off".into();
+    }
     // The prelude's keys (Execute's prelude, instances.rs), set as it does:
     // in getgenv(), falling back to _G, before the run starts.
     // (The genv the VM was built with: no Luau call a script could hook.)
