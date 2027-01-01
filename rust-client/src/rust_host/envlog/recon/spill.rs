@@ -1,12 +1,15 @@
 //! envdeep: trace "deep" keeps its stream on disk. The engine hands over full chunks of whole
 //! records (vm_envlog_recon.h `recon_handoff`, about 4 MiB each); `on_chunk` copies one into a
 //! channel and a writer thread zstd-compresses it to `<dir>/recon-<run>.zst` as frames of
-//! `[u32 compressed bytes][u32 words][zstd]`. The reader gives the chunks back in order. The file
-//! is removed once the reconstruction is done, and it is never served. Without a directory of
-//! the run (the desktop app), the compressed frames stay in memory.
+//! `[u32 compressed bytes][u32 words][zstd]`. The reader gives the chunks back in order. On unix
+//! the file is unlinked as soon as it is made (only this process holds it: it is never served,
+//! and a worker killed mid-run leaves nothing behind). The disk's free space is checked before
+//! each write: under RESERVE (the run's own log needs the room) or on a write error, the rest of
+//! the frames stay in memory (at most MEM_BYTES); past that the trace's tail is lost, and the
+//! report says why. Without a directory of the run (the desktop app), the system's temp dir.
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
-use std::path::PathBuf;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
@@ -14,19 +17,47 @@ use std::sync::{Arc, Mutex};
 pub(crate) const CHUNK_WORDS: u64 = 1 << 19;
 /// Compressed bytes a run may write (past it the trace's tail is lost, and the note says so).
 pub(crate) const MAX_BYTES: u64 = 1 << 30;
+/// Free bytes the disk keeps for everything else (the run's log first): below it, no more
+/// records go to disk.
+pub(crate) const RESERVE: u64 = 1 << 30;
+/// Compressed bytes kept in memory once the disk is not used (about a deep run's whole trace).
+pub(crate) const MEM_BYTES: u64 = 160 << 20;
 
 #[derive(Default)]
 pub(crate) struct Stats {
     pub chunks: u64,
     pub words: u64,
     pub bytes: u64,
+    /// Of them, kept in memory (the disk was nearly full, or a write failed).
+    pub mem_bytes: u64,
     pub lost: bool,
+    /// Why records went to memory or were lost ("the disk had 0.4 GB free", a write error).
     pub error: Option<String>,
 }
 
-enum Sink {
-    File(std::io::BufWriter<File>),
-    Mem(Vec<u8>),
+/// Where frames go: the file while the disk has room, then memory (a file's frames come first).
+struct Sink {
+    /// (unbuffered: a frame is one write, so a failed one leaves only a torn last frame)
+    file: Option<File>,
+    /// The disk's free space was checked at (bytes written then): again every 64 MiB.
+    checked_at: u64,
+    mem: Vec<u8>,
+}
+
+/// Free bytes on the file system of `p` (None: not known).
+#[cfg(unix)]
+fn free_bytes(p: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+#[cfg(not(unix))]
+fn free_bytes(_p: &Path) -> Option<u64> {
+    None
 }
 
 /// What the reader needs before it builds anything, collected by the writer thread while the
@@ -68,26 +99,49 @@ impl Side {
 pub(crate) struct DeepSpill {
     tx: Option<SyncSender<Vec<u64>>>,
     th: Option<std::thread::JoinHandle<(Sink, Side)>>,
+    /// The file's name while it is in the directory (not unix: removed at the end).
     pub path: Option<PathBuf>,
     pub stats: Arc<Mutex<Stats>>,
+    /// The file handle (from the start; the writer's handle may be dropped when the disk fills).
+    file: Option<File>,
     mem: Option<Vec<u8>>,
     pub side: Side,
 }
 
 impl DeepSpill {
     pub(crate) fn open(dir: Option<PathBuf>, run: &str) -> Option<Box<DeepSpill>> {
-        let (sink, path) = match dir {
+        let mut note: Option<String> = None;
+        let (file, path, dirp) = match dir {
             Some(d) => {
                 let safe: String = run.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
                 let p = d.join(format!("recon-{}-{safe}.zst", std::process::id()));
-                match File::create(&p) {
-                    Ok(f) => (Sink::File(std::io::BufWriter::with_capacity(1 << 20, f)), Some(p)),
-                    Err(_) => (Sink::Mem(Vec::new()), None),
+                let free = free_bytes(&d);
+                if free.is_some_and(|f| f < RESERVE) {
+                    note = Some(format!("the disk had {} MB free, under the {} MB kept for the log", free.unwrap_or(0) >> 20, RESERVE >> 20));
+                    (None, None, None)
+                } else {
+                    match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&p) {
+                        Ok(f) => {
+                            // (unix: gone from the directory at once; the handle keeps it)
+                            #[cfg(unix)]
+                            let kept = std::fs::remove_file(&p).is_err();
+                            #[cfg(not(unix))]
+                            let kept = true;
+                            (Some(f), kept.then_some(p), Some(d))
+                        }
+                        Err(e) => {
+                            note = Some(format!("the records file could not be made ({e})"));
+                            (None, None, None)
+                        }
+                    }
                 }
             }
-            None => (Sink::Mem(Vec::new()), None),
+            None => (None, None, None),
         };
-        let stats = Arc::new(Mutex::new(Stats::default()));
+        let rfile = file.as_ref().and_then(|f| f.try_clone().ok());
+        let file = if rfile.is_some() { file } else { None };
+        let sink = Sink { file, checked_at: 0, mem: Vec::new() };
+        let stats = Arc::new(Mutex::new(Stats { error: note, ..Stats::default() }));
         let st = stats.clone();
         // Two chunks may wait (the backpressure: the script waits rather than the memory grows).
         let (tx, rx): (SyncSender<Vec<u64>>, Receiver<Vec<u64>>) = sync_channel(2);
@@ -95,6 +149,7 @@ impl DeepSpill {
             .name("envrecon-spill".into())
             .spawn(move || {
                 let mut sink = sink;
+                let dirp = dirp;
                 let mut side = Side::default();
                 for w in rx {
                     side.scan(&w);
@@ -113,43 +168,59 @@ impl DeepSpill {
                             continue;
                         }
                     };
+                    let n = z.len() as u64 + 8;
                     s = st.lock().unwrap();
-                    if s.bytes + z.len() as u64 + 8 > MAX_BYTES {
+                    if s.bytes + n > MAX_BYTES {
                         s.lost = true;
+                        s.error.get_or_insert(format!("past {} MB of compressed records", MAX_BYTES >> 20));
                         continue;
                     }
+                    let file_bytes = s.bytes - s.mem_bytes;
                     drop(s);
                     let mut head = [0u8; 8];
                     head[..4].copy_from_slice(&(z.len() as u32).to_le_bytes());
                     head[4..].copy_from_slice(&(w.len() as u32).to_le_bytes());
-                    let r = match &mut sink {
-                        Sink::File(f) => f.write_all(&head).and_then(|_| f.write_all(&z)),
-                        Sink::Mem(m) => {
-                            m.extend_from_slice(&head);
-                            m.extend_from_slice(&z);
-                            Ok(())
-                        }
-                    };
-                    let mut s = st.lock().unwrap();
-                    match r {
-                        Ok(()) => {
-                            s.chunks += 1;
-                            s.words += w.len() as u64;
-                            s.bytes += z.len() as u64 + 8;
-                        }
-                        Err(e) => {
-                            s.lost = true;
-                            s.error.get_or_insert(e.to_string());
+                    // The disk keeps its reserve (checked every 64 MiB written and at the first write).
+                    if sink.file.is_some() && (file_bytes == 0 || file_bytes >= sink.checked_at + (64 << 20)) {
+                        sink.checked_at = file_bytes;
+                        if let Some(free) = dirp.as_deref().and_then(free_bytes) {
+                            if free < RESERVE + (64 << 20) {
+                                sink.file = None; // (its frames so far stay readable through the reader's handle)
+                                st.lock().unwrap().error.get_or_insert(format!("the disk had {} MB free, under the {} MB kept for the log", free >> 20, RESERVE >> 20));
+                            }
                         }
                     }
-                }
-                if let Sink::File(f) = &mut sink {
-                    let _ = f.flush();
+                    let mut to_mem = sink.file.is_none();
+                    if let Some(f) = sink.file.as_mut() {
+                        let mut fr = Vec::with_capacity(z.len() + 8);
+                        fr.extend_from_slice(&head);
+                        fr.extend_from_slice(&z);
+                        if let Err(e) = f.write_all(&fr) {
+                            // A failed write leaves a torn frame: the file is read up to its
+                            // last whole frame, and the rest goes to memory.
+                            sink.file = None;
+                            st.lock().unwrap().error.get_or_insert(format!("writing the records failed ({e})"));
+                            to_mem = true;
+                        }
+                    }
+                    let mut s = st.lock().unwrap();
+                    if to_mem {
+                        if s.mem_bytes + n > MEM_BYTES {
+                            s.lost = true;
+                            continue;
+                        }
+                        sink.mem.extend_from_slice(&head);
+                        sink.mem.extend_from_slice(&z);
+                        s.mem_bytes += n;
+                    }
+                    s.chunks += 1;
+                    s.words += w.len() as u64;
+                    s.bytes += n;
                 }
                 (sink, side)
             })
             .ok()?;
-        Some(Box::new(DeepSpill { tx: Some(tx), th: Some(th), path, stats, mem: None, side: Side::default() }))
+        Some(Box::new(DeepSpill { tx: Some(tx), th: Some(th), path, stats, file: rfile, mem: None, side: Side::default() }))
     }
 
     /// Waits for every chunk handed over to be written.
@@ -157,9 +228,8 @@ impl DeepSpill {
         drop(self.tx.take());
         if let Some(t) = self.th.take() {
             if let Ok((sink, side)) = t.join() {
-                if let Sink::Mem(m) = sink {
-                    self.mem = Some(m);
-                }
+                drop(sink.file);
+                self.mem = Some(sink.mem);
                 self.side = side;
             }
         }
@@ -167,15 +237,14 @@ impl DeepSpill {
 
     /// The chunks, in order (after `finish`).
     pub(crate) fn reader(&mut self) -> Option<Chunks> {
-        if let Some(m) = self.mem.take() {
-            return Some(Chunks { src: Src::Mem(m, 0) });
-        }
-        let p = self.path.as_ref()?;
-        let f = File::open(p).ok()?;
-        Some(Chunks { src: Src::File(BufReader::with_capacity(1 << 20, f)) })
+        let file = self.file.take().and_then(|mut f| f.seek(SeekFrom::Start(0)).ok().map(|_| BufReader::with_capacity(1 << 20, f)));
+        let mem = self.mem.take().unwrap_or_default();
+        Some(Chunks { file, mem: Src(mem, 0) })
     }
 
+    /// The records are no longer needed: the file goes (its handle, and its name if it has one).
     pub(crate) fn remove(&mut self) {
+        self.file = None;
         if let Some(p) = self.path.take() {
             let _ = std::fs::remove_file(p);
         }
@@ -189,28 +258,37 @@ impl Drop for DeepSpill {
     }
 }
 
-enum Src {
-    File(BufReader<File>),
-    Mem(Vec<u8>, usize),
+struct Src(Vec<u8>, usize);
+
+/// The frames of the file (up to its last whole one), then those kept in memory.
+pub(crate) struct Chunks {
+    file: Option<BufReader<File>>,
+    mem: Src,
 }
 
-pub(crate) struct Chunks {
-    src: Src,
+impl Chunks {
+    fn file_frame(f: &mut BufReader<File>, head: &mut [u8; 8]) -> Option<Vec<u8>> {
+        f.read_exact(head).ok()?;
+        let n = u32::from_le_bytes(head[..4].try_into().ok()?) as usize;
+        if n > (64 << 20) {
+            return None;
+        }
+        let mut z = vec![0u8; n];
+        f.read_exact(&mut z).ok()?;
+        Some(z)
+    }
 }
 
 impl Iterator for Chunks {
     type Item = Vec<u64>;
     fn next(&mut self) -> Option<Vec<u64>> {
         let mut head = [0u8; 8];
-        let z: Vec<u8> = match &mut self.src {
-            Src::File(f) => {
-                f.read_exact(&mut head).ok()?;
-                let n = u32::from_le_bytes(head[..4].try_into().ok()?) as usize;
-                let mut z = vec![0u8; n];
-                f.read_exact(&mut z).ok()?;
-                z
-            }
-            Src::Mem(m, at) => {
+        let from_file = self.file.as_mut().and_then(|f| Self::file_frame(f, &mut head));
+        let z: Vec<u8> = match from_file {
+            Some(z) => z,
+            None => {
+                self.file = None;
+                let Src(m, at) = &mut self.mem;
                 if *at + 8 > m.len() {
                     return None;
                 }
@@ -293,5 +371,57 @@ pub(crate) fn rec_serial(w: &[u64], i: usize) -> Option<u32> {
     match kind {
         1 | 2 | 3 | 11 | 12 | 15 | 16 => w.get(i + 1).map(|x| (*x & 0xffff_ffff) as u32),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(n: u64) -> Vec<u64> {
+        // whole records: FREE (kind 7, 2 words) each
+        (0..n).flat_map(|i| [7u64, i]).collect()
+    }
+
+    #[test]
+    fn spill_reads_back_and_leaves_no_file() {
+        let dir = std::env::temp_dir().join(format!("envdeep-spill-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sp = DeepSpill::open(Some(dir.clone()), "t").unwrap();
+        let ctx = &*sp as *const DeepSpill as *mut std::ffi::c_void;
+        let a = chunk(1000);
+        let b = chunk(3000);
+        unsafe {
+            on_chunk(ctx, a.as_ptr(), a.len());
+            on_chunk(ctx, b.as_ptr(), b.len());
+        }
+        sp.finish();
+        // (unix: unlinked at once; whatever the disk had free, nothing is left in the directory)
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the records file is not in the run's directory");
+        let got: Vec<Vec<u64>> = sp.reader().unwrap().collect();
+        assert_eq!(got, vec![a, b]);
+        let st = sp.stats.lock().unwrap();
+        assert_eq!(st.chunks, 2);
+        assert!(!st.lost);
+        drop(st);
+        sp.remove();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spill_without_a_dir_keeps_frames_in_memory() {
+        let mut sp = DeepSpill::open(None, "t").unwrap();
+        let ctx = &*sp as *const DeepSpill as *mut std::ffi::c_void;
+        let a = chunk(500);
+        unsafe { on_chunk(ctx, a.as_ptr(), a.len()) };
+        sp.finish();
+        let (mem, all) = {
+            let st = sp.stats.lock().unwrap();
+            (st.mem_bytes, st.bytes)
+        };
+        assert!(all > 0 && mem == all, "no file: every frame in memory ({mem} of {all} bytes)");
+        let got: Vec<Vec<u64>> = sp.reader().unwrap().collect();
+        assert_eq!(got, vec![a]);
     }
 }
