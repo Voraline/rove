@@ -31,6 +31,8 @@ mod crypto_tests;
 mod toggle_tests;
 #[cfg(test)]
 mod honesty_tests;
+#[cfg(test)]
+mod perf_tests;
 
 use crate::envlog::{builder::EnvLogBuilder, model::*, redact::SecretMatcher};
 use mlua::{Function, Lua, Table, Thread, Value};
