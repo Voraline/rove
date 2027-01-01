@@ -3388,7 +3388,8 @@
    "lua_regex": [
     "^for i = 2, 800, 2 do -- x400",
     "\\n\\tpcall\\(function\\(\\.\\.\\.\\)[^\\n]*\\n\\t\\tpcall\\(function\\(\\)[^\\n]*raised again right after as \"LPH:3: [^\\n]*\\n\\t\\t\\terror\\(i\\)",
-    "^hookfunction\\(function\\([^\\n]*, function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"OB_31 inside hook, was\", \"locked\"\\)",
+    "^hookfunction\\((\\w+|function\\([^\\n]*), function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"OB_31 inside hook, was\", \"locked\"\\)",
+    "^hookfunction\\((\\w+), function[\\s\\S]*?\\n\\1\\(\\) -- L31",
     "game:HttpGet\\(\"https://example\\.com/\"\\)",
     "^R\\.folder\\w* = Instance\\.new\\(\"Folder\"\\)|\\tR\\.folder\\w* = Instance\\.new\\(\"Folder\"\\)",
     "^R\\.folder\\w*\\.Name = \"OB_07\"",
