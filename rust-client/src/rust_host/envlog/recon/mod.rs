@@ -607,6 +607,13 @@ thread_local! {
 /// Scoring lifts of one function in all of a deep trace's windows.
 const CROSS_SCORED: u32 = 16;
 
+/// envdeep: the reconstruction's deep-only work (descend-on-reject, the too-large memo, the
+/// vmflow retry): trace "deep" only, so a normal trace's reconstruction costs what it did (on the
+/// owner's OB test they took its 1.0 s to the full 2.5 s).
+fn deep_rebuild() -> bool {
+    MULT.with(|m| m.get()) > 1
+}
+
 /// Scoring state shared by the first pass and the descents (envdeep).
 struct Scoring {
     per_closure: HashMap<u32, u32>,
@@ -712,7 +719,7 @@ fn score_frames(g: &Graph, ix: &Index, frames: &mut dyn Iterator<Item = u32>, in
             eprintln!("recon: frame {fi} {:?} size {size}: score {} useful {useful} stmts {} outputs {:?} opaque {:?}", fn_name(g, fi), lf.score, lf.stmts.len(), lf.outputs, lf.opaque);
         }
         if lf.score >= 8 && useful {
-            if lf.stmts.len() > MAX_STMTS * SCORED_SLACK {
+            if lf.stmts.len() > MAX_STMTS * SCORED_SLACK && deep_rebuild() {
                 // Hopeless as one function: named in the note, and what ran inside it is scored.
                 too_large(g, fi, lf.stmts.len());
                 let e = sc.large.entry(f.proto).or_insert(u32::MAX);
@@ -803,7 +810,7 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
     // A root not kept: the frames inside its calls are scored on their own and their outermost
     // candidates queued (the "inside a frame that qualified" rule hid them).
     let mut descend = |frames: &[u32], queue: &mut std::collections::VecDeque<(u32, Vec<u32>)>, scored: &mut HashMap<u32, u32>, sc: &mut Scoring, done: &HashSet<(u32, u32)>| {
-        if descents >= 64 || over() {
+        if descents >= 64 || over() || !deep_rebuild() {
             return;
         }
         descents += 1;
@@ -841,7 +848,7 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
         {
             let f0 = &g.frames[frames[0] as usize];
             let size = f0.last.saturating_sub(f0.first);
-            if sc.large.get(&f0.proto).is_some_and(|&s| size >= s / 2) {
+            if deep_rebuild() && sc.large.get(&f0.proto).is_some_and(|&s| size >= s / 2) {
                 if dbg {
                     eprintln!("recon: frame {} of a function too large before: not rebuilt, descending", frames[0]);
                 }
@@ -869,7 +876,7 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
         // envdeep vmflow: partial on branches: once more with tables never written as constants
         // (lift.rs VMFLOW); kept only when that is checked, or names what the first did not.
         if let Some((a, _)) = &rb {
-            if a.status != "verified" && a.notes.iter().any(|n| n.contains("a branch on the data")) && !over() {
+            if deep_rebuild() && a.status != "verified" && a.notes.iter().any(|n| n.contains("a branch on the data")) && !over() {
                 lift::set_vmflow(true);
                 let rb2 = rebuild(g, &ix, cl, &frames, secret);
                 lift::set_vmflow(false);
