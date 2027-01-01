@@ -337,7 +337,9 @@ pub(crate) fn section(c: &CryptoLog) -> Vec<String> {
     let mut busy: Vec<&TraceSite> = c.sites.iter().filter(|s| s.n > s.full && s.kind != TraceKind::Script).collect();
     busy.sort_by(|a, b| b.n.cmp(&a.n).then(a.line.cmp(&b.line)));
     if !busy.is_empty() {
-        v.push("busy lines (past the budget: counted, the last calls kept):".into());
+        // Past 4,096 calls a line's operand counts and last calls sample every 16th call
+        // (vm_envlog_tap.h kTapSat); counts, ranges and shift amounts stay exact.
+        v.push("busy lines (past the budget: counted, the last calls kept; past 4,096 calls a line's operands and last calls are every 16th call's):".into());
     }
     let mut names = Namer::new();
     for s in busy.iter().take(48) {
