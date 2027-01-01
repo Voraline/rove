@@ -744,7 +744,7 @@ impl<'a> Renderer<'a> {
             }
             // An executor or builtin function is written by its global name,
             // never bound to a local.
-            Value::Func { kind: FuncKind::Executor | FuncKind::Builtin, name: Some(n), .. } if global_path(n) => (vec![], false),
+            Value::Func { vid, kind: FuncKind::Executor | FuncKind::Builtin, name: Some(n), .. } if global_path(n) && !self.an.hook_orig.contains(vid) => (vec![], false),
             Value::Table { vid, .. } | Value::Func { vid, .. } => (vec![VKey::Vid(*vid)], true),
             Value::Ref { vid } => (vec![VKey::Vid(*vid)], true),
             Value::Conn { vid } | Value::Userdata { vid, .. } => (vec![VKey::Vid(*vid)], false),
@@ -1094,6 +1094,14 @@ impl<'a> Renderer<'a> {
                         None => e,
                     },
                     _ => e,
+                }
+            }
+            // The original hookfunction returned: the name it was bound to
+            // (written as the hooked function's name it would run the hook).
+            Value::Func { vid, kind: FuncKind::Executor | FuncKind::Builtin | FuncKind::C, .. } if self.an.hook_orig.contains(vid) && self.lookup(&[VKey::Vid(*vid)]).is_some() => {
+                match self.mode {
+                    Mode::Print => Expr::p(self.lookup(&[VKey::Vid(*vid)]).unwrap_or_default()),
+                    Mode::Plan => Expr::p(String::new()),
                 }
             }
             Value::Func { kind: FuncKind::Executor | FuncKind::Builtin, name: Some(n), .. } if self.known_global(n) => Expr::p(n.clone()),
@@ -1630,7 +1638,10 @@ impl<'a> Renderer<'a> {
                 };
             }
         }
-        let hint = name.map(sanitize).filter(|s| !s.is_empty()).unwrap_or_else(|| "fn".into());
+        // A hook's saved original keeps the hooked function's name (print):
+        // never a local that shadows it.
+        let name = name.filter(|_| !self.an.hook_orig.contains(&vid));
+        let hint = name.map(sanitize).filter(|s| !s.is_empty()).unwrap_or_else(|| if self.an.hook_orig.contains(&vid) { "original".into() } else { "fn".into() });
         let what = match (name, line > 0) {
             (Some(n), true) => format!("function {n}, line {line}: not logged where it was made"),
             (Some(n), false) => format!("function {n}: not logged where it was made"),

@@ -151,6 +151,9 @@ pub(crate) struct FlushState {
     pub hooked: HashMap<usize, Vid>,
     /// The script's __namecall hook replacement, once it hooked one.
     pub namecall_hook: Option<Vid>,
+    /// The originals hookfunction returned (by address): a call through one
+    /// is the saved original (`oldprint(...)`), not the hooked function.
+    hook_originals: HashSet<usize>,
     /// Its __index / __newindex hook replacements (hookmetamethod on an
     /// Instance): a logged instance read / write runs them.
     index_hook: Option<Vid>,
@@ -1393,7 +1396,7 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
             let kind = EventKind::Call { callee: Callee::Builtin { name: name.into() }, self_: None, args, ret: (status == raw::RES_OK).then_some(values), api: None };
             done.push((p.order, mk(kind, flags, note, errored)));
         }
-        PendKind::Call { callee, self_, args, raw_args, name, .. } => {
+        PendKind::Call { callee, callee_ptr, self_, args, raw_args, name, .. } => {
             let ok = status == raw::RES_OK;
             let note = match (note, status) {
                 (n, raw::RES_NEVER) => Some(n.map_or("never returned".into(), |n| format!("{n}; never returned"))),
@@ -1460,6 +1463,9 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
                     if let Some(n) = run.names.get(&ptr_of(target)).cloned() {
                         run.names.entry(orig.to_pointer() as usize).or_insert(n);
                     }
+                    if run.flush.hook_originals.len() < 10_000 {
+                        run.flush.hook_originals.insert(orig.to_pointer() as usize);
+                    }
                 }
             }
             // Instances the run makes are its own (not game code: destroying
@@ -1481,6 +1487,16 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
             if p.fold != 0 && run.flush.fold_meta.len() < 1_000_000 {
                 run.flush.fold_orders.insert(order, p.fold);
             }
+            // A call through the original hookfunction returned (the hook's
+            // `oldprint("[hooked]", ...)`): the original, by its value, so
+            // the .lua calls the saved original, not the hooked function
+            // (which would run the hook again, forever).
+            let callee = match callee {
+                Callee::Builtin { name } | Callee::Executor { name, .. } if how.is_none() && run.flush.hook_originals.contains(&callee_ptr) => {
+                    Callee::ScriptFunc { vid: vid_of(conv.lua, run, callee_ptr), name: Some(name), line: -1 }
+                }
+                c => c,
+            };
             if !more && call_name != "coroutine.yield" {
                 // The common case: one event, moved (no copies).
                 let kind = EventKind::Call { callee, self_, args, ret: ok.then_some(values), api };

@@ -2096,6 +2096,30 @@
     "^-- algorithm: (?!unknown)"
    ]
   },
+  "s120-g2-hook-print-original": {
+   "flags": [
+    "hook"
+   ],
+   "output_contains": [
+    "[hooked] G2H_01 via hooked print",
+    "G2H_02 print restored"
+   ],
+   "lua_contains": [
+    "= hookfunction(print, function(",
+    "hookfunction(print, original)"
+   ],
+   "lua_not_contains": [
+    "hookfunction(print, print)",
+    "print(\"[hooked]\""
+   ],
+   "replay_output": true,
+   "kind": "surface",
+   "group": "hooks",
+   "notes": "E2 #10: hookfunction(print, f) whose f calls the saved original: the .lua binds the original (local original = hookfunction(...)) and the hook body calls it, so replay prints '[hooked] ...' once instead of recursing; the restore is hookfunction(print, original).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
   "s121-g2-hook-script-fn": {
    "flags": [
     "hook"

@@ -76,6 +76,10 @@ pub struct Analysis {
     /// the hook), Some(false) when the hooked function was never called after,
     /// None when the log cannot tell (an __index hook).
     pub hook_ran: HashMap<Vid, Option<bool>>,
+    /// The originals hookfunction / replaceclosure returned (their vids):
+    /// written as the name they were bound to (`original(...)`), never as
+    /// the hooked function's global name (that would run the hook again).
+    pub hook_orig: HashSet<Vid>,
     /// Synthetic run (tid) -> the values its function was called with
     /// (self, key for an __index; the arguments after the function for a
     /// pcall): in its body they are written as its parameters.
@@ -310,6 +314,15 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         }
     }
     hook_runs_seen(log, &mut a.hook_ran);
+    for e in &log.events {
+        if let EventKind::Call { callee, ret: Some(r), .. } = &e.kind {
+            if canonical_name(callee).is_some_and(|n| matches!(n, "hookfunction" | "replaceclosure")) {
+                if let Some(Value::Func { vid, .. }) = r.first() {
+                    a.hook_orig.insert(*vid);
+                }
+            }
+        }
+    }
     for (i, e) in events.iter().enumerate() {
         a.thread_events.entry(e.tid).or_default().push(i);
         if let EventKind::Index { target: t @ Value::Instance { .. }, key, value: Value::Func { vid, kind: crate::envlog::model::FuncKind::C, .. } } = &e.kind {

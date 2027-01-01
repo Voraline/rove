@@ -551,6 +551,11 @@ e("s94-envmore-insights", "surface", "insights",
              r"^-- Strings it revealed \(used, not text in the source\): \d+ \(first: [^\n]*\"GetChildren\""],
   lua_not_contains=["FixturePlayer\" to", "detected"], json_contains=['"insights"', '"verdict"'])
 # envteam2 G2 (1 Jan 2027): hooks + renderer.
+e("s120-g2-hook-print-original", "surface", "hooks",
+  "E2 #10: hookfunction(print, f) whose f calls the saved original: the .lua binds the original (local original = hookfunction(...)) and the hook body calls it, so replay prints '[hooked] ...' once instead of recursing; the restore is hookfunction(print, original).",
+  flags=["hook"], output_contains=["[hooked] G2H_01 via hooked print", "G2H_02 print restored"],
+  lua_contains=["= hookfunction(print, function(", "hookfunction(print, original)"],
+  lua_not_contains=["hookfunction(print, print)", 'print("[hooked]"'], replay_output=True)
 e("s121-g2-hook-script-fn", "surface", "hooks",
   "E2 #6: hookfunction on the script's own function: the hooked function stays the script's function (its stub says script function target), never 'game function'.",
   flags=["hook"], output_contains=["G2S_01 hookfn 200 2"],
