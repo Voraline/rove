@@ -187,3 +187,107 @@ fn recon_off() {
     assert!(!text.contains("reconstructed algorithm"));
     assert!(log.crypto.as_ref().is_none_or(|c| c.recon.is_empty()));
 }
+
+/// envbudget: a call that runs past its budget stops alone; a function called after it is
+/// still traced and rebuilt, and the note names what was not rebuilt and why.
+#[test]
+fn budget_cut_ends_only_that_call() {
+    let warm = "local acc = 1\nfor i = 1, 500000 do acc = (acc * 31 + i) % 65521 end\nlocal encrypted = encrypt(13 * 8, 7 * 15)";
+    let src = FEISTEL.replace("local encrypted = encrypt(13 * 8, 7 * 15)", warm);
+    let (log, _) = run(&src, json!({}));
+    let r = recon_text(&log);
+    eprintln!("{r}");
+    let c = log.crypto.as_ref().expect("crypto");
+    let a = c.recon.iter().find(|a| a.name == "encrypt").expect("encrypt rebuilt after the cut");
+    assert_eq!(a.status, "verified", "{r}");
+    let n = c.recon_note.as_deref().unwrap_or("");
+    assert!(n.contains("a call ran past the 1,000,000 ops one call may trace"), "{n}");
+    assert!(n.contains("the script's main chunk"), "{n}");
+    assert!(!n.contains("the run's trace budget ran out"), "{n}");
+}
+
+/// envbudget: a long call with no arithmetic (tables, UI) is not traced past its first 65,536 ops.
+#[test]
+fn plumbing_is_not_traced() {
+    let build = "local items = {}\nfor i = 1, 40000 do items[i] = {name = \"item\", on = true} end\nlocal encrypted = encrypt(13 * 8, 7 * 15)";
+    let src = FEISTEL.replace("local encrypted = encrypt(13 * 8, 7 * 15)", build);
+    let (log, _) = run(&src, json!({}));
+    let r = recon_text(&log);
+    let c = log.crypto.as_ref().expect("crypto");
+    let a = c.recon.iter().find(|a| a.name == "encrypt").expect("encrypt rebuilt");
+    assert_eq!(a.status, "verified", "{r}");
+    let n = c.recon_note.as_deref().unwrap_or("");
+    assert!(n.contains("no arithmetic there"), "{n}");
+}
+
+/// envbudget: a call the run's memory budget cannot hold is taken back out of the trace (it
+/// costs nothing), and what runs later still fits.
+#[test]
+fn memory_full_takes_the_call_back() {
+    let warm = "local acc = 1\nfor i = 1, 60000 do acc = (acc * 31 + i) % 65521 end\nlocal encrypted = encrypt(13 * 8, 7 * 15)";
+    let src = FEISTEL.replace("local encrypted = encrypt(13 * 8, 7 * 15)", warm);
+    // SAFETY (env): the recon tests run one at a time (--test-threads=1).
+    unsafe { std::env::set_var("ROVE_RECON_BUDGET", "100000,4000000,1500000") };
+    let (log, _) = run(&src, json!({}));
+    unsafe { std::env::remove_var("ROVE_RECON_BUDGET") };
+    let r = recon_text(&log);
+    let c = log.crypto.as_ref().expect("crypto");
+    let a = c.recon.iter().find(|a| a.name == "encrypt").expect("encrypt rebuilt");
+    assert_eq!(a.status, "verified", "{r}");
+    let n = c.recon_note.as_deref().unwrap_or("");
+    assert!(n.contains("the trace's memory (30 MB) was full while they ran"), "{n}");
+    assert!(n.contains("the script's main chunk"), "{n}");
+    assert!(!n.contains("the run's trace budget"), "{n}");
+}
+
+/// envbudget: calls too interleaved to be taken back (a main chunk and the coroutine it
+/// resumes) stop alone once their records pass a quarter of the free memory, instead of
+/// filling it and stopping the run (deep's 8M-op per-call budget held more records than its
+/// memory: LuaAuth's loader did that, and nothing after it was traced); what runs later is
+/// still traced and rebuilt.
+#[test]
+fn interleaved_calls_do_not_fill_the_trace() {
+    let warm = "local co = coroutine.wrap(function() local a = 1 while true do for i = 1, 100 do a = (a * 31 + i) % 65521 end coroutine.yield(a) end end)\nlocal acc = 1\nfor i = 1, 3000 do acc = (acc + co()) % 65521 for j = 1, 20 do acc = (acc * 7 + j) % 65521 end end\nlocal encrypted = encrypt(13 * 8, 7 * 15)";
+    let src = FEISTEL.replace("local encrypted = encrypt(13 * 8, 7 * 15)", warm);
+    // SAFETY (env): the recon tests run one at a time (--test-threads=1).
+    unsafe { std::env::set_var("ROVE_RECON_BUDGET", "10000000,1000000,8000000") };
+    let (log, _) = run(&src, json!({}));
+    unsafe { std::env::remove_var("ROVE_RECON_BUDGET") };
+    let r = recon_text(&log);
+    let c = log.crypto.as_ref().expect("crypto");
+    let n = c.recon_note.as_deref().unwrap_or("");
+    let a = c.recon.iter().find(|a| a.name == "encrypt").unwrap_or_else(|| panic!("encrypt rebuilt: {n}"));
+    assert_eq!(a.status, "verified", "{r}");
+    assert!(n.contains("grew by a quarter of the trace's free memory (7 MB in all)"), "{n}");
+    assert!(n.contains("the script's main chunk"), "{n}");
+    assert!(!n.contains("the run's trace budget"), "{n}");
+}
+
+/// envbudget review: a table the cipher reads, rewritten by calls the trace no longer records (a
+/// setup function past its first 16 calls, after the main chunk's own trace stopped), is
+/// snapshotted again: the rebuilt cipher holds its contents as the cipher found them (the first
+/// snapshot would have given the 16th setup call's table, and no replay would match).
+#[test]
+fn untraced_writes_are_snapshotted_again() {
+    let src = r#"
+local T = {}
+for i = 1, 256 do T[i] = i end
+local function fill(k) for i = 1, 256 do T[i] = (i * k + 7) % 256 end end
+local function enc(data)
+	local out = {}
+	for i = 1, #data do out[i] = string.char(bit32.bxor(string.byte(data, i), T[(i - 1) % 256 + 1])) end
+	return table.concat(out)
+end
+enc("warm")
+local z = 0
+for i = 1, 400000 do z = (z + i) % 77 end
+for r = 1, 40 do fill(r) table.insert(T, 1, r) table.remove(T, 1) end
+for r = 1, 3 do enc("hello world secret message " .. r) end
+"#;
+    let (log, _) = run(src, json!({}));
+    let r = recon_text(&log);
+    let c = log.crypto.as_ref().expect("crypto");
+    let a = c.recon.iter().find(|a| a.name == "enc").expect("enc rebuilt");
+    assert_eq!(a.status, "verified", "{r}");
+    assert!(r.contains("local T = {47, 87, 127"), "{r}");
+}

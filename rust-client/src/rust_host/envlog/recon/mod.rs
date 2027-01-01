@@ -15,6 +15,7 @@ pub(crate) mod emit;
 pub(crate) mod graph;
 pub(crate) mod lift;
 pub(crate) mod roll;
+pub(crate) mod stats;
 pub(crate) mod structure;
 pub(crate) mod verify;
 #[cfg(test)]
@@ -34,21 +35,34 @@ use crate::envlog::crypto::ReconAlg;
 struct ReconOut {
     w: *const u64,
     n: usize,
+    /// traced
     ops: u64,
     cut: u8,
+    /// ops that reached the hook (untraced frames: only those it still follows)
+    #[allow(dead_code)]
+    seen: u64,
+    regions: u32,
+    rcut: u32,
 }
 
 unsafe extern "C-unwind" {
-    fn rove_envlog_recon_config(state: *mut mlua::ffi::lua_State, max_ops: u64, max_words: u64, max_snap: u64, max_str: u64);
+    fn rove_envlog_recon_config(state: *mut mlua::ffi::lua_State, max_ops: u64, max_words: u64, max_snap: u64, max_str: u64, region_ops: u64);
     fn rove_envlog_recon_take(state: *mut mlua::ffi::lua_State, out: *mut ReconOut);
     fn rove_envlog_recon_free(state: *mut mlua::ffi::lua_State);
 }
 
-/// Budgets (normal; deep is 8x).
-const OPS: u64 = 1_500_000;
-const WORDS: u64 = 12_000_000;
+/// Budgets (normal; deep is 8x, its stream words 4x: they are the memory).
+/// OPS / WORDS are the run's (traced ops; a cut stops the trace), REGION one
+/// region's (an invocation and what it calls; a cut ends only that region).
+const OPS: u64 = 2_000_000;
+const WORDS: u64 = 16_000_000;
+const REGION: u64 = 1_000_000;
 const SNAP: u64 = 1_000_000;
 const STR: u64 = 8 << 20;
+/// Region-starting invocations traced per closure (C side K_CLOSURE) and the
+/// plumbing test's length (PLUMB_OPS): for the notes.
+const K_CLOSURE: u32 = 16;
+const PLUMB_OPS: u64 = 1 << 16;
 const MAX_ALGS: usize = 6;
 
 pub(crate) fn wanted(mode: &str, recon: &str, source_len: usize) -> Option<u64> {
@@ -64,14 +78,28 @@ pub(crate) fn wanted(mode: &str, recon: &str, source_len: usize) -> Option<u64> 
 /// Starts the trace (after rove_envlog_begin).
 pub(crate) fn start(lua: &Lua, mult: u64) {
     MULT.with(|m| m.set(mult));
+    let (ops, words, region) = budgets(mult);
     unsafe {
-        let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_config(state, OPS * mult, WORDS * mult, SNAP * mult, STR * mult));
+        let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_config(state, ops, words, SNAP * mult, STR * mult, region));
     }
+}
+
+/// (run ops, run words, region ops) for a multiplier; ROVE_RECON_BUDGET="ops,words,region" overrides (measurement).
+fn budgets(mult: u64) -> (u64, u64, u64) {
+    let wm = if mult > 1 { mult / 2 } else { 1 };
+    let mut b = (OPS * mult, WORDS * wm, REGION * mult);
+    if let Ok(v) = std::env::var("ROVE_RECON_BUDGET") {
+        let x: Vec<u64> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        if x.len() == 3 {
+            b = (x[0], x[1], x[2]);
+        }
+    }
+    b
 }
 
 /// The run ends: rebuilds what it can. `names`: closure address -> name.
 pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(&[u8]) -> bool) -> (Vec<ReconAlg>, Option<String>) {
-    let mut out = ReconOut { w: std::ptr::null(), n: 0, ops: 0, cut: 0 };
+    let mut out = ReconOut { w: std::ptr::null(), n: 0, ops: 0, cut: 0, seen: 0, regions: 0, rcut: 0 };
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_take(state, &mut out));
     }
@@ -81,35 +109,107 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
         }
         return (Vec::new(), None);
     }
-    let words: Vec<u64> = unsafe { std::slice::from_raw_parts(out.w, out.n) }.to_vec();
+    let cnames: HashMap<u64, String> = names.iter().map(|(k, v)| (*k as u64, v.clone())).collect();
+    let t0 = Instant::now();
+    let mult = MULT.with(|m| m.get()).max(1);
+    set_deadline(mult);
+    let mut g = Graph::new(cnames);
+    {
+        // Read in place (a copy of the stream doubled the peak memory); freed right after.
+        let words: &[u64] = unsafe { std::slice::from_raw_parts(out.w, out.n) };
+        stats::dump(words, out.ops, out.cut);
+        g.build(words);
+    }
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_free(state));
     }
-    let cnames: HashMap<u64, String> = names.iter().map(|(k, v)| (*k as u64, v.clone())).collect();
-    let t0 = Instant::now();
-    set_deadline(MULT.with(|m| m.get()).max(1));
-    let mut g = Graph::new(cnames);
-    g.build(&words);
-    drop(words);
+    stats::graph("built", &g, t0.elapsed().as_millis());
     DROPPED.with(|d| d.set(0));
+    LARGE.with(|d| d.borrow_mut().clear());
     let mut algs = reconstruct(&g, secret);
     let dropped = DROPPED.with(|d| d.get());
+    stats::graph("done", &g, t0.elapsed().as_millis());
     let late = over();
     DEADLINE.with(|d| d.set(None));
-    let note = if late {
-        Some(format!(
-            "reconstruction: its time ran out ({} ms{}; the run's other logging is complete); what is shown was rebuilt in time",
-            t0.elapsed().as_millis(),
-            if out.cut != 0 { format!(", and the trace stopped after {} ops", out.ops) } else { String::new() }
-        ))
-    } else if out.cut != 0 {
-        Some(format!(
-            "reconstruction trace: its budget ran out after {} ops (rerun with trace \"deep\" for 8x); what ran later was not rebuilt ({} ms)",
-            out.ops,
-            t0.elapsed().as_millis()
-        ))
-    } else {
+    let (run_ops, run_words, region_ops) = budgets(mult);
+    let deep = if mult > 1 { String::new() } else { " (rerun with trace \"deep\" for 8x)".to_string() };
+    let mut parts: Vec<String> = Vec::new();
+    if late {
+        parts.push(format!("its time ran out ({} ms; the run's other logging is complete): what is shown was rebuilt in time", t0.elapsed().as_millis()));
+    }
+    // Functions whose own trace stopped (the rest of the run was still traced).
+    let mut big: Vec<(String, u32, u64)> = Vec::new(); // (name, calls, most ops)
+    let mut full: Vec<(String, u32, u64)> = Vec::new();
+    let mut half: Vec<(String, u32, u64)> = Vec::new();
+    let mut plumb = 0u32;
+    for (_f, proto, why, ops) in &g.rcuts {
+        if *why == 2 {
+            plumb += 1;
+            continue;
+        }
+        let n = proto_label(&g, *proto);
+        let list = match *why {
+            3 => &mut full,
+            4 => &mut half,
+            _ => &mut big,
+        };
+        match list.iter_mut().find(|b| b.0 == n) {
+            Some(b) => {
+                b.1 += 1;
+                b.2 = b.2.max(*ops);
+            }
+            None => list.push((n, 1, *ops)),
+        }
+    }
+    if !big.is_empty() {
+        let shown: Vec<String> = big
+            .iter()
+            .take(6)
+            .map(|(n, c, _)| if *c > 1 { format!("{n} ({c} calls)") } else { n.clone() })
+            .collect();
+        let more = if big.len() > 6 { format!(" and {} more", big.len() - 6) } else { String::new() };
+        parts.push(format!(
+            "not rebuilt in full, a call ran past the {} ops one call may trace{deep}: {}{more}; what they called after that was traced on its own",
+            thousands(region_ops),
+            shown.join(", ")
+        ));
+    }
+    if !half.is_empty() {
+        let shown: Vec<String> = half.iter().take(6).map(|(n, _, o)| format!("{n} (at {} ops)", thousands(*o))).collect();
+        let more = if half.len() > 6 { format!(" and {} more", half.len() - 6) } else { String::new() };
+        parts.push(format!(
+            "not rebuilt in full, a call was stopped because the trace's records (its own and those of calls that ran beside it) grew by a quarter of the trace's free memory ({} MB in all) while it was open{deep}: {}{more}; what ran after it was traced on its own",
+            run_words * 8 >> 20,
+            shown.join(", ")
+        ));
+    }
+    if !full.is_empty() {
+        let shown: Vec<String> = full.iter().take(6).map(|(n, _, o)| format!("{n} (at {} ops)", thousands(*o))).collect();
+        let more = if full.len() > 6 { format!(" and {} more", full.len() - 6) } else { String::new() };
+        parts.push(format!("not rebuilt, the trace's memory ({} MB) was full while they ran{deep}: {}{more}", run_words * 8 >> 20, shown.join(", ")));
+    }
+    if plumb > 0 {
+        parts.push(format!("{plumb} call(s) not traced past their first {} ops: no arithmetic there (tables, UI, plumbing)", thousands(PLUMB_OPS)));
+    }
+    LARGE.with(|l| {
+        let l = l.borrow();
+        if !l.is_empty() {
+            let shown: Vec<String> = l.iter().take(6).map(|(n, s)| format!("{n} ({} statements)", thousands(*s as u64))).collect();
+            parts.push(format!("not rebuilt, too large to write out (over {} statements: an interpreter or a recursion written out): {}", thousands(MAX_STMTS as u64), shown.join(", ")));
+        }
+    });
+    if out.cut != 0 {
+        parts.push(format!(
+            "the run's trace budget (its memory: {} ops, {} MB of records) ran out after {} traced ops{deep}: functions first called later were not traced",
+            thousands(run_ops),
+            run_words * 8 >> 20,
+            thousands(out.ops)
+        ));
+    }
+    let note = if parts.is_empty() {
         None
+    } else {
+        Some(format!("reconstruction ({} ms; {} ops traced in {} call(s), the first {K_CLOSURE} of each function and what they called): {}", t0.elapsed().as_millis(), thousands(out.ops), thousands(out.regions as u64), parts.join("; ")))
     };
     algs.truncate(MAX_ALGS);
     let note = match (note, dropped) {
@@ -127,8 +227,44 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
 
 /// Lifted statements past which a function is not rebuilt (see rebuild).
 const MAX_STMTS: usize = 12_000;
+/// A root whose scoring lift (helpers inline) is this many times MAX_STMTS is not rebuilt: calls
+/// to helpers shorten a body, but not by this much (the corpus' largest cipher: about 4,000
+/// statements inline).
+const SCORED_SLACK: usize = 4;
+
+/// "12,345"
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut o = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            o.push(',');
+        }
+        o.push(c);
+    }
+    o
+}
+
+/// A frame's function as the notes name it.
+fn frame_label(g: &Graph, f: u32) -> String {
+    proto_label(g, g.frames.get(f as usize).map(|x| x.proto).unwrap_or(0))
+}
+
+/// (proto 1 is the first one the trace saw: the script's main chunk)
+fn proto_label(g: &Graph, proto: u32) -> String {
+    let p = g.protos.get(&proto);
+    match (p.and_then(|p| p.name.clone()), p.map(|p| p.line)) {
+        (None, _) if proto == 1 => "the script's main chunk".to_string(),
+        (Some(n), Some(l)) if l > 0 => format!("{n} (L{l})"),
+        (Some(n), _) => n,
+        (None, Some(l)) if l > 0 => format!("the function at L{l}"),
+        _ => "a function".to_string(),
+    }
+}
 
 thread_local! {
+    /// Candidates not rebuilt for their size: (name, statements).
+    static LARGE: std::cell::RefCell<Vec<(String, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     static DROPPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static MULT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
@@ -154,15 +290,40 @@ struct Cand {
     frame: u32,
     score: u32,
     size: u32,
+    /// Statements of its scoring lift (no helpers: their bodies written inline).
+    stmts: u32,
+}
+
+/// ROVE_RECON_DEBUG: a step that took 20 ms or more (where the reconstruction's time goes).
+fn slow(what: &str, t: Instant) {
+    let ms = t.elapsed().as_millis();
+    if ms >= 20 && std::env::var("ROVE_RECON_DEBUG").is_ok() {
+        eprintln!("recon: {what} took {ms} ms");
+    }
+}
+
+/// Records a candidate not rebuilt for its size (named in the log's note).
+fn too_large(g: &Graph, root: u32, stmts: usize) {
+    let n = frame_label(g, root);
+    LARGE.with(|l| {
+        let mut l = l.borrow_mut();
+        if !l.iter().any(|x| x.0 == n) {
+            l.push((n, stmts));
+        }
+    });
 }
 
 /// Every algorithm root in the graph, rebuilt and checked.
 pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<ReconAlg> {
+    let t0 = Instant::now();
     let ix = Index::new(g);
+    slow("index", t0);
+    let t0 = Instant::now();
     let none: HashMap<u32, u32> = HashMap::new();
     // Candidates: frames with parameters whose data feeds crypto-ish ops.
     let mut per_closure: HashMap<u32, u32> = HashMap::new();
     let mut cands: Vec<Cand> = Vec::new();
+    let mut qual: HashSet<u32> = HashSet::new();
     let mut work: u64 = 0;
     for (fi, f) in g.frames.iter().enumerate() {
         if over() {
@@ -176,6 +337,25 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
                 eprintln!("recon: frame {fi} {:?} skipped: first {} last {} rets {}", fn_name(g, fi as u32), f.first, f.last, f.rets.is_some());
             }
             continue;
+        }
+        // Inside a frame that already qualified: it can only be covered by that root (the
+        // roots are the outermost candidates), so it is not lifted for its score (a
+        // recursive loader lifted its whole subtree once per level).
+        {
+            let mut p = f.parent;
+            let mut d = 0;
+            let mut inside = false;
+            while p != NONE && d < 256 {
+                if qual.contains(&p) {
+                    inside = true;
+                    break;
+                }
+                p = g.frames[p as usize].parent;
+                d += 1;
+            }
+            if inside {
+                continue;
+            }
         }
         let k = per_closure.entry(f.closure).or_insert(0);
         if *k >= 8 {
@@ -204,9 +384,11 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
             eprintln!("recon: frame {fi} {:?} size {size}: score {} useful {useful} stmts {} outputs {:?} opaque {:?}", fn_name(g, fi as u32), lf.score, lf.stmts.len(), lf.outputs, lf.opaque);
         }
         if lf.score >= 8 && useful {
-            cands.push(Cand { frame: fi as u32, score: lf.score, size });
+            cands.push(Cand { frame: fi as u32, score: lf.score, size, stmts: lf.stmts.len() as u32 });
+            qual.insert(fi as u32);
         }
     }
+    slow("scoring", t0);
     // Roots: the outermost candidates.
     cands.sort_by(|a, b| b.size.cmp(&a.size).then(a.frame.cmp(&b.frame)));
     let mut roots: Vec<&Cand> = Vec::new();
@@ -254,6 +436,10 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
     by_closure.sort_by(|a, b| b.2.cmp(&a.2));
     let mut algs = Vec::new();
     let mut done: HashSet<u32> = HashSet::new();
+    // The scoring lift's size per root frame: a root far past the limit is not rebuilt at all
+    // (its helper search and twelve more lifts took seconds, past the time limit, on Luraph's
+    // and Prometheus' loaders, only for the result to be rejected as too large).
+    let scored: HashMap<u32, u32> = cands.iter().map(|c| (c.frame, c.stmts)).collect();
     let mut queue: std::collections::VecDeque<(u32, Vec<u32>)> = by_closure.iter().take(MAX_ALGS).map(|(c, f, _)| (*c, f.clone())).collect();
     while let Some((cl, frames)) = queue.pop_front() {
         if algs.len() >= MAX_ALGS || over() {
@@ -262,7 +448,19 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
         if !done.insert(cl) {
             continue;
         }
-        if let Some((a, helpers)) = rebuild(g, &ix, cl, &frames, secret) {
+        if let Some(&n) = frames.first().and_then(|f| scored.get(f)) {
+            if n as usize > MAX_STMTS * SCORED_SLACK {
+                if std::env::var("ROVE_RECON_DEBUG").is_ok() {
+                    eprintln!("recon: frame {} scored at {n} statements, over {}: not rebuilt", frames[0], MAX_STMTS * SCORED_SLACK);
+                }
+                too_large(g, frames[0], n as usize);
+                continue;
+            }
+        }
+        let tr = Instant::now();
+        let rb = rebuild(g, &ix, cl, &frames, secret);
+        slow(&format!("rebuild of frame {}", frames[0]), tr);
+        if let Some((a, helpers)) = rb {
             // Partial: its helpers, verified on their own, come next (TEA inside a padding wrapper).
             if a.status != "verified" {
                 for (hc, hf, score) in helpers {
@@ -354,7 +552,7 @@ fn write_fn(g: &Graph, lf: &Lifted, nm: &mut Names, name: &str) -> (emit::FnText
     let txt = emit::emit_fn(g, lf, &rl, nm, name, params.clone(), lf.hints.clone());
     for p in &params {
         if !before.contains(p) {
-            nm.used.remove(p);
+            nm.release(p);
         }
     }
     (txt, rl, lf.clone())
@@ -471,7 +669,11 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     closures.sort_by(|a, b| b.1.cmp(&a.1));
     let mut helpers: HashMap<u32, u32> = HashMap::new();
     let mut hlist: Vec<Helper> = Vec::new();
+    let th = Instant::now();
     for (hc, _) in closures.iter().take(24) {
+        if over() {
+            return None;
+        }
         let hframes: Vec<u32> = inner.iter().copied().filter(|x| g.frames[*x as usize].closure == *hc && g.frames[*x as usize].rets.is_some()).take(12).collect();
         if hframes.is_empty() {
             continue;
@@ -513,13 +715,27 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         let name = fn_name(g, hframes[0]).unwrap_or_else(|| format!("helper{}", idx + 1));
         hlist.push(Helper { closure: *hc, lf, name, frames: hframes });
     }
-    // The root's invocations.
+    slow("helper search", th);
+    // The root's invocations. The first one over the limit ends it (the other eleven were lifted
+    // too before, each as large).
+    let tl = Instant::now();
     let mut lifted: Vec<Lifted> = Vec::new();
     for f in frames.iter().take(12) {
+        if over() {
+            return None;
+        }
         if let Some(lf) = lift(g, ix, *f, &helpers, 4_000_000) {
+            if lifted.is_empty() && lf.stmts.len() > MAX_STMTS {
+                if std::env::var("ROVE_RECON_DEBUG").is_ok() {
+                    eprintln!("recon: {} statements, over {MAX_STMTS}: not rebuilt", lf.stmts.len());
+                }
+                too_large(g, root, lf.stmts.len());
+                return None;
+            }
             lifted.push(lf);
         }
     }
+    slow("root lifts", tl);
     // A captured table without a name whose values came from math.random: "keys".
     let entry0 = g.frames[root as usize].first;
     let mut lifted = lifted;
@@ -547,9 +763,7 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     // in the recon corpus is about 4,000): writing it out ignored the time limit (qa1's fib(20),
     // 54,726 statements, took 20 s past it).
     if lf0.stmts.len() > MAX_STMTS {
-        if std::env::var("ROVE_RECON_DEBUG").is_ok() {
-            eprintln!("recon: {} statements, over {MAX_STMTS}: not rebuilt", lf0.stmts.len());
-        }
+        too_large(g, root, lf0.stmts.len());
         return None;
     }
     let root_name = emit::sanitize(&fn_name(g, root).unwrap_or_else(|| match g.proto_of_frame(root) {
@@ -573,7 +787,9 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         fns.push(t);
         texts_lf.push((h.name.clone(), lfx, rl));
     }
+    let tw = Instant::now();
     let (rt, rrl, lfx) = write_fn(g, &lf0, &mut nm, &root_fn);
+    slow("write_fn root", tw);
     rolled_loops.push((root_fn.clone(), rt.loops.clone()));
     texts_lf.push((root_fn.clone(), lfx, rrl));
     fns.push(rt);
@@ -778,7 +994,9 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     let mut detail_fail: Option<String> = None;
     let mut results: Vec<(bool, String)> = Vec::new();
     let mut inv_ok = false;
+    let tv = Instant::now();
     let checked = if over() { Err("not checked: the reconstruction's time ran out".to_string()) } else { verify::run(&program, remaining()) };
+    slow("verify", tv);
     match checked {
         Ok(res) => {
             let inv_res: Vec<bool> = res.iter().skip(calls.len()).map(|r| r.ok).collect();
@@ -842,7 +1060,9 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         format!("{matched} of {ncalls} recorded calls reproduced, but see below")
     };
     let const_vals: Vec<Vec<f64>> = nm.consts.iter().map(|(_, v)| v.iter().filter_map(|x| x.as_num()).collect()).collect();
+    let ts = Instant::now();
     let structure = structure::describe(g, &texts_lf, &rolled_loops, &fns, &captured_desc, &captured_vals, &const_vals);
+    slow("structure", ts);
     // The block as it goes in the log: a verified one asserts its replays (no output, nothing
     // else touched); a partial one lists what the check found.
     let mut code = vec!["do".to_string()];
