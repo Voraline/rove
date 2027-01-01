@@ -346,9 +346,12 @@ pub struct EventString {
 pub type BlockFn<'a> = &'a dyn Fn(&[u8], &[u8; 16]) -> Option<([u8; 16], [u8; 16])>;
 
 pub fn hex(b: &[u8]) -> String {
+    // A table, not format! per byte: the data trace hexes every kept string and buffer head.
+    const D: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(b.len() * 2);
     for x in b {
-        s.push_str(&format!("{x:02x}"));
+        s.push(D[(x >> 4) as usize] as char);
+        s.push(D[(x & 15) as usize] as char);
     }
     s
 }
@@ -2003,6 +2006,16 @@ fn dedupe(findings: &mut Vec<Finding>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// envteam2 #31: the table hex writes what format!("{:02x}") wrote, for every byte.
+    #[test]
+    fn hex_is_lowercase_two_digits_per_byte() {
+        let all: Vec<u8> = (0..=255u8).collect();
+        let want: String = all.iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(hex(&all), want);
+        assert_eq!(unhex(&hex(&all)), all);
+        assert_eq!(hex(&[]), "");
+    }
 
     fn s(b: &[u8], id: u64) -> TVal {
         TVal::str_bytes(b, id)

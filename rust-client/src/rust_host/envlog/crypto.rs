@@ -227,6 +227,10 @@ struct State {
     /// envdeep: table elements kept in the rows (deep keeps up to 256 per table argument: past
     /// ELEMS_CAP in all, the rest show as "more", which bounds deep's memory).
     kept_elems: usize,
+    /// This drain's strings by address (they are held by the drain's values, so an address is
+    /// one string): the secret scan, hex head and sha256 of a string many calls share (a
+    /// script's payload passed to string.byte / string.sub) are made once. `None`: hidden.
+    strs: HashMap<usize, Option<TVal>>,
 }
 
 /// Table elements a deep data trace keeps in all (about 64 bytes each in memory). A normal
@@ -298,7 +302,7 @@ pub(crate) fn start(lua: &Lua, opts: &Options) {
             }
         }
     }
-    STATE.with(|s| *s.borrow_mut() = Some(State { vm: vm_of(lua), deep, calls: Vec::new(), at: HashMap::new(), secret: HashSet::new(), kept_bytes: 0, kept_elems: 0 }));
+    STATE.with(|s| *s.borrow_mut() = Some(State { vm: vm_of(lua), deep, calls: Vec::new(), at: HashMap::new(), secret: HashSet::new(), kept_bytes: 0, kept_elems: 0, strs: HashMap::new() }));
 }
 
 /// Registers the light closures (name, function).
@@ -319,13 +323,21 @@ fn conv(run: &Run, st: &mut State, items: &[TapItem], pool: &[u8], vals: &[LValu
         LValue::Integer(n) => TVal::num(n as f64),
         LValue::Number(n) => TVal::num(n),
         LValue::String(s) => {
-            let b = s.as_bytes();
-            let hidden = !run.secrets.scan(&b).is_empty() || run.secrets.holds_piece(&b);
-            if hidden {
+            let key = s.to_pointer() as usize;
+            let made = match st.strs.get(&key) {
+                Some(m) => m.clone(),
+                None => {
+                    let b = s.as_bytes();
+                    let hidden = !run.secrets.scan(&b).is_empty() || run.secrets.holds_piece(&b);
+                    let m = (!hidden).then(|| TVal::str_bytes(&b, it.id));
+                    st.strs.insert(key, m.clone());
+                    m
+                }
+            };
+            let Some(mut t) = made else {
                 *secret = true;
-                return TVal::Str { hex: String::new(), len: b.len() as u64, sha256: None, id: it.id, redacted: true, full: Vec::new() };
-            }
-            let mut t = TVal::str_bytes(&b, it.id);
+                return TVal::Str { hex: String::new(), len: s.as_bytes().len() as u64, sha256: None, id: it.id, redacted: true, full: Vec::new() };
+            };
             if let TVal::Str { full, .. } = &mut t {
                 if st.kept_bytes + full.len() > FULL_BYTES {
                     full.clear();
@@ -450,6 +462,7 @@ pub(crate) fn drain(lua: &Lua, run: &mut Run) {
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| rove_envlog_tap_clear(state));
     }
+    st.strs.clear();
     for r in &rows {
         let mut secret = false;
         let args = values(run, &mut st, &items, &pool, &vals, r.a0, r.na, &mut secret);
@@ -511,6 +524,7 @@ pub(crate) fn drain(lua: &Lua, run: &mut Run) {
             st.secret.insert(x.id);
         }
     }
+    st.strs.clear();
     STATE.with(|s| *s.borrow_mut() = Some(st));
 }
 
