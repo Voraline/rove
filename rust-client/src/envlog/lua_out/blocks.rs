@@ -2944,6 +2944,21 @@ impl<'a> Renderer<'a> {
         let guardable = !is_hook && tids.iter().all(|t| *t >= super::analyze::SYNTH_TID);
         if texts.len() == 1 && segs.len() == 1 {
             let c = texts.pop().unwrap_or_default();
+            let quiet = c.lines.iter().all(|l| l.trim_start().starts_with("-- simulated by the env logger"));
+            let n = run_ids.len();
+            let sim = tids.iter().filter(|t| self.an.simulated.contains_key(t)).count();
+            if quiet && n > 1 {
+                // Every run made no logged call: say how many there were and
+                // who caused them, not "N more with the same calls" under
+                // an empty body.
+                let who = match sim {
+                    0 => String::new(),
+                    s if s == n => ", all simulated by the env logger (not the script)".into(),
+                    s => format!(": {} by the script, {s} simulated by the env logger", n - s),
+                };
+                self.push_line(format!("-- (ran {n} times, with no logged calls{who})"), None);
+                return;
+            }
             self.put_captured(&c, 0, false);
             let same = run_ids.len() - 1;
             if same > 0 {

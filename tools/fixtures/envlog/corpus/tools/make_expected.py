@@ -583,6 +583,10 @@ e("s126-g2-index-hook-cclosure", "surface", "hooks",
   flags=["hook"], output_contains=["G2I_01 index SPOOFED G2IFolder", "G2I_02 fired 5"],
   lua_contains=["return old(self, k) -- every other call"],
   lua_not_contains=["a function the log did not see being made", "with the same calls"], replay_output=True)
+e("s127-g2-fired-handlers", "surface", "signals",
+  "E2 #18: a handler run once by fireclickdetector and once by the env logger's simulated input, with no logged calls: '(ran 2 times, with no logged calls: 1 by the script, 1 simulated by the env logger)', not 'ran 1 more time with the same calls' under an empty body.",
+  output_contains=["G2F_01 clicks true"],
+  lua_contains=["ran 2 times, with no logged calls: 1 by the script, 1 simulated by the env logger"], lua_not_contains=["more time with the same calls"])
 S["r03-cookie-stealer"]["lua_contains"] = list(S["r03-cookie-stealer"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your cookie (base64) to webhook.site."]
 S["r02-webhook-logger"]["lua_contains"] = list(S["r02-webhook-logger"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your hardware id, your name"]
 

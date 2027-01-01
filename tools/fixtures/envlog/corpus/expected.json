@@ -2253,6 +2253,23 @@
     "^-- algorithm: (?!unknown)"
    ]
   },
+  "s127-g2-fired-handlers": {
+   "output_contains": [
+    "G2F_01 clicks true"
+   ],
+   "lua_contains": [
+    "ran 2 times, with no logged calls: 1 by the script, 1 simulated by the env logger"
+   ],
+   "lua_not_contains": [
+    "more time with the same calls"
+   ],
+   "kind": "surface",
+   "group": "signals",
+   "notes": "E2 #18: a handler run once by fireclickdetector and once by the env logger's simulated input, with no logged calls: '(ran 2 times, with no logged calls: 1 by the script, 1 simulated by the env logger)', not 'ran 1 more time with the same calls' under an empty body.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
   "s13-crypt-encoding": {
    "flags": [],
    "flags_exact": true,
