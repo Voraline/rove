@@ -322,3 +322,72 @@ fn a_handler_mentioned_in_an_earlier_body_gets_its_body_at_its_connect() {
     assert!(p16 < p17, "{t}");
     assert!(t.contains(":Connect(x)"), "{t}");
 }
+
+/// Owner's OB test (OB_26 / OB_27): a handler's pcall'd closure reads
+/// `proxy.print`; the proxy's __index (a function no call on this thread
+/// handed over) pcalls a helper. That nested pcall is inside the closure's
+/// run, not the handler's own code: the closure's one call is one run, so
+/// the print after it replays (no run counter splitting it in two).
+#[test]
+fn a_nested_pcall_from_a_metamethod_does_not_split_the_run() {
+    let mut b = B::new("split.lua");
+    let h = func(30, None, 3, &[]);
+    let f = func(31, None, 3, &[]);
+    let g = func(32, None, 3, &[]);
+    let be = inst("iref:local:1", "BindableEvent", vec![seg("BindableEvent", SegVia::NilParent, "BindableEvent")]);
+    let sig = Value::Userdata { vid: 10, ty: "RBXScriptSignal".into() };
+    b.ev(1, 2, call(builtin("Instance.new"), None, vec![s("BindableEvent")], Some(vec![be.clone()])));
+    b.ev(1, 3, EventKind::Index { target: be.clone(), key: "Event".into(), value: sig.clone() });
+    b.ev(1, 3, EventKind::Connect { signal: sig, how: ConnectHow::Connect, func: h.clone(), conn: Value::Conn { vid: 12 } });
+    b.ev(1, 9, call(method("BindableEvent", "Fire"), Some(be.clone()), vec![s("sent")], None));
+    b.thread(2, 1, SpawnHow::Callback, h.clone());
+    b.log.threads.last_mut().unwrap().at = Caller { chunk: 0, line: 9, func: None, linedefined: 1, closure: Some(1), within: None, hook: None };
+    let e = b.ev(2, 3, call(builtin("pcall"), None, vec![f, s("sent")], Some(vec![Value::Bool { v: true }])));
+    e.caller.closure = Some(30);
+    let e = b.ev(2, 3, call(builtin("tostring"), None, vec![n(1.0)], Some(vec![s("1")])));
+    e.caller.closure = Some(31);
+    e.caller.within = Some(31);
+    // The metamethod (closure 40, never handed over on this thread) pcalls
+    // g, which reads the environment.
+    let e = b.ev(2, 3, call(builtin("pcall"), None, vec![g, s("print")], Some(vec![Value::Bool { v: true }])));
+    e.caller.closure = Some(40);
+    e.caller.within = Some(40);
+    let e = b.ev(2, 3, call(builtin("type"), None, vec![s("print")], Some(vec![s("string")])));
+    e.caller.closure = Some(32);
+    e.caller.within = Some(32);
+    let e = b.ev(2, 3, call(builtin("print"), None, vec![s("OB_27 second event"), s("sent")], None));
+    e.caller.closure = Some(31);
+    e.caller.within = Some(31);
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(!t.contains("R.runs_"), "{t}");
+    let p = t.find("pcall(function(").expect(t);
+    let pr = t.find("print(\"OB_27 second event\", \"sent\")").expect(t);
+    assert!(p < pr, "{t}");
+    assert!(t.lines().any(|l| l.starts_with("\t\tprint(\"OB_27 second event\"")), "{t}");
+}
+
+/// The handler's own code between two runs of the same function still ends
+/// the first run (f ran twice, once per logged pcall: a run counter).
+#[test]
+fn the_threads_own_code_between_runs_still_splits_them() {
+    let mut b = B::new("two.lua");
+    let h = func(30, None, 3, &[]);
+    let f = func(31, None, 3, &[]);
+    let sig = Value::Userdata { vid: 10, ty: "RBXScriptSignal".into() };
+    b.ev(1, 2, EventKind::Connect { signal: sig, how: ConnectHow::Connect, func: h.clone(), conn: Value::Conn { vid: 12 } });
+    b.thread(2, 1, SpawnHow::Callback, h.clone());
+    for k in 0..2 {
+        let e = b.ev(2, 3, call(builtin("pcall"), None, vec![f.clone()], Some(vec![Value::Bool { v: true }])));
+        e.caller.closure = Some(30);
+        let e = b.ev(2, 3, call(builtin("print"), None, vec![s("in f"), n(k as f64)], None));
+        e.caller.closure = Some(31);
+        e.caller.within = Some(31);
+        let e = b.ev(2, 4, call(builtin("print"), None, vec![s("main"), n(k as f64)], None));
+        e.caller.closure = Some(30);
+    }
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("-- run 2"), "{t}");
+    assert_eq!(t.matches("print(\"main\"").count(), 2, "{t}");
+}

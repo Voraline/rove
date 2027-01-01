@@ -197,6 +197,21 @@ pub fn event_values<'a>(k: &'a EventKind, out: &mut Vec<&'a Value>) {
     }
 }
 
+/// Whether a call event hands over function `f` (an argument, or in a
+/// table argument).
+fn offers(k: &EventKind, f: Vid) -> bool {
+    let EventKind::Call { args, .. } = k else { return false };
+    let mut fs: Vec<&Value> = Vec::new();
+    for v in args {
+        match v {
+            Value::Func { .. } => fs.push(v),
+            t @ Value::Table { .. } => nested_func_values(t, 0, &mut fs),
+            _ => {}
+        }
+    }
+    fs.iter().any(|v| func_vid(v) == Some(f))
+}
+
 fn walk_value<'a>(v: &'a Value, f: &mut impl FnMut(&'a Value)) {
     f(v);
     match v {
@@ -706,6 +721,18 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         .collect();
     for tid in &tids {
         let list = pcall_before_its_run(events, &a.thread_events[tid]);
+        // The thread's own function (a handler, a spawned function).
+        // Not on the script's own thread: there an obfuscator's VM runs all
+        // of the script in closures of its own, and a run that ended would
+        // take in what came after it.
+        let base = if *tid == a.root_tid { None } else { log.threads.iter().find(|t| t.tid == *tid).and_then(|t| func_vid(&t.func)) };
+        // Events of code no call on this thread handed over, run while a
+        // run is open (an obfuscator's __index metamethod pcalling its
+        // helper while the handler's pcall'd closure reads `proxy.print`):
+        // held, and put into that run when the next event goes on with it;
+        // the thread's own code, a new handover of the run's function, or
+        // more than a few such events end the run as before.
+        let mut pending: Vec<usize> = Vec::new();
         // Func -> when it was last handed to a call (the order of handovers).
         let mut offered: HashMap<Vid, usize> = HashMap::new();
         // Wrapper target -> the wrapper closure that ran it; wrapper -> the
@@ -784,7 +811,22 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                 (Some(c), _) => Some(c),
                 (None, w) => w,
             };
-            if let Some(c) = home {
+            let hands_over_open = || open_moved.keys().any(|&x| offers(&e.kind, x));
+            // The body of a function a held event handed over (the
+            // metamethod's pcall'd helper): held with it.
+            let held_body = home.is_some_and(|c| !open_moved.contains_key(&c) && pending.len() < 8 && pending.iter().any(|&p| offers(&events[p].kind, c)));
+            if held_body {
+                pending.push(i);
+            } else if let Some(c) = home {
+                if !pending.is_empty() {
+                    match open_moved.get(&c) {
+                        Some(&r) => moved[r].1.append(&mut pending),
+                        None => {
+                            keep.append(&mut pending);
+                            open_moved.clear();
+                        }
+                    }
+                }
                 match open_moved.get(&c) {
                     Some(&r) => moved[r].1.push(i),
                     None => {
@@ -793,8 +835,11 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                         moved.push((c, vec![i]));
                     }
                 }
+            } else if base.is_some() && !open_moved.is_empty() && pending.len() < 8 && e.caller.closure.is_some() && e.caller.closure != base && !matches!(e.kind, EventKind::ThreadEnd { .. }) && !hands_over_open() {
+                pending.push(i);
             } else {
                 // Back on the thread's own code: the runs so far are over.
+                keep.append(&mut pending);
                 open_moved.clear();
                 keep.push(i);
             }
@@ -827,6 +872,7 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                 }
             }
         }
+        keep.append(&mut pending);
         if moved.is_empty() && hook_runs.is_empty() && !dropped {
             continue;
         }
