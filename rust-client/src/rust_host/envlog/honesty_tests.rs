@@ -131,3 +131,19 @@ fn requests_without_an_answer_say_so() {
     assert!(line.contains("no answer (HttpError:"), "{line}");
     assert!(!line.contains("reply 0 B"), "{line}");
 }
+
+/// #32: the reconstruction's deadline fits in what is left of the run's time limit (at least
+/// 300 ms), and says when that made it shorter.
+#[test]
+fn reconstruction_fits_in_the_run_time_left() {
+    use std::time::Duration;
+    if std::env::var_os("ROVE_RECON_MS").is_some() {
+        return;
+    }
+    assert!(!super::recon::set_deadline(1, Duration::from_secs(60)), "a minute left: the usual 2.5 s");
+    assert!(super::recon::set_deadline(1, Duration::ZERO), "nothing left: squeezed");
+    assert!(!super::recon::over(), "at least 300 ms");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(super::recon::over(), "300 ms, not 2.5 s");
+    assert!(super::recon::set_deadline(8, Duration::from_secs(5)), "deep (20 s) within 5 s left");
+}

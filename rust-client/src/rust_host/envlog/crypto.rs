@@ -789,7 +789,8 @@ pub(crate) fn finish(lua: &Lua, run: &mut Run) {
     let names: HashMap<usize, String> = run.names.iter().map(|(k, v)| (*k, v.name.clone())).collect();
     let secrets = &run.secrets;
     let secret = |b: &[u8]| !secrets.scan(b).is_empty() || secrets.holds_piece(b);
-    let (recon, note, report, hint) = super::recon::finish(lua, &names, &secret);
+    let left = (run.started + std::time::Duration::from_secs(run.max_seconds)).saturating_duration_since(std::time::Instant::now());
+    let (recon, note, report, hint) = super::recon::finish(lua, &names, &secret, left);
     log.recon = recon;
     log.recon_note = note;
     log.recon_report = report;
