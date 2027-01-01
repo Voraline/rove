@@ -1221,24 +1221,50 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
             _ => 0u8.hash(h),
         }
     }
-    for (tid, fine) in multi_run {
-        let Some(list) = a.thread_events.get(&tid) else { continue };
-        let params: &[Value] = a.run_args.get(&tid).map_or(&[], |v| v.as_slice());
-        let mut h = super::blocks::FxHasher::default();
+    // The bodies a run's events open (a pcall'd function's runs) are part of
+    // what the run did: two runs whose own calls match but whose pcall'd
+    // closure printed different things are not "the same calls" (owner's OB
+    // test: the second InputBegan run, KeyCode.P, was folded into the first
+    // and OB_25 went to the end of the file as an orphan).
+    fn hash_run(a: &Analysis, events: &[Event], list: &[usize], params: &[Value], fine: bool, h: &mut super::blocks::FxHasher, depth: u32, n: &mut u32) {
         for &i in list {
+            if *n == 0 {
+                return;
+            }
+            *n -= 1;
             let e = &events[i];
-            e.kind.tag().hash(&mut h);
-            e.caller.line.hash(&mut h);
+            e.kind.tag().hash(h);
+            e.caller.line.hash(h);
             if let EventKind::Call { callee, args, .. } = &e.kind {
-                callee_name(callee).hash(&mut h);
+                callee_name(callee).hash(h);
                 if fine {
                     let mut budget = 64;
                     for x in args {
-                        arg_hash(x, params, &mut h, &mut budget);
+                        arg_hash(x, params, h, &mut budget);
+                    }
+                }
+            }
+            if depth < 4 {
+                if let Some(gs) = a.owner.get(&i) {
+                    for &g in gs {
+                        0xB7u8.hash(h);
+                        for t in &a.groups[g].tids {
+                            if let Some(l) = a.thread_events.get(t) {
+                                let ps: &[Value] = a.run_args.get(t).map_or(&[], |v| v.as_slice());
+                                hash_run(a, events, l, ps, fine, h, depth + 1, n);
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+    for (tid, fine) in multi_run {
+        let Some(list) = a.thread_events.get(&tid) else { continue };
+        let params: &[Value] = a.run_args.get(&tid).map_or(&[], |v| v.as_slice());
+        let mut h = super::blocks::FxHasher::default();
+        let mut n = 4096u32;
+        hash_run(&a, events, list, params, fine, &mut h, 0, &mut n);
         a.sig.insert(tid, h.finish());
     }
     a

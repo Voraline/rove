@@ -391,3 +391,29 @@ fn the_threads_own_code_between_runs_still_splits_them() {
     assert!(t.contains("-- run 2"), "{t}");
     assert_eq!(t.matches("print(\"main\"").count(), 2, "{t}");
 }
+
+/// Owner's OB test (OB_25): two runs of a handler whose own calls match
+/// (`pcall(f, input)`) but whose pcall'd closures printed different things
+/// are two runs, not "ran 1 more time with the same calls" (the second
+/// closure's body was lost from the handler and orphaned at the end).
+#[test]
+fn runs_differing_only_inside_a_pcall_are_not_folded() {
+    let mut b = B::new("keys.lua");
+    let h = func(30, None, 3, &[]);
+    let sig = Value::Userdata { vid: 10, ty: "RBXScriptSignal".into() };
+    b.ev(1, 2, EventKind::Connect { signal: sig, how: ConnectHow::Connect, func: h.clone(), conn: Value::Conn { vid: 12 } });
+    for (k, (tid, msg)) in [(2u32, "OB_no key"), (3u32, "OB_25 key P")].into_iter().enumerate() {
+        let f = func(40 + k as u32, None, 3, &[]);
+        b.thread(tid, 1, SpawnHow::Callback, h.clone());
+        let e = b.ev(tid, 3, call(builtin("pcall"), None, vec![f], Some(vec![Value::Bool { v: true }])));
+        e.caller.closure = Some(30);
+        let e = b.ev(tid, 3, call(builtin("print"), None, vec![s(msg)], None));
+        e.caller.closure = Some(40 + k as u32);
+        e.caller.within = Some(40 + k as u32);
+    }
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(!t.contains("ran 1 more time"), "{t}");
+    assert!(!t.contains("started where the log could not see"), "{t}");
+    assert!(t.contains("print(\"OB_25 key P\")"), "{t}");
+}
