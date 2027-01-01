@@ -76,6 +76,11 @@ pub struct Analysis {
     /// the hook), Some(false) when the hooked function was never called after,
     /// None when the log cannot tell (an __index hook).
     pub hook_ran: HashMap<Vid, Option<bool>>,
+    /// Handler runs (callback threads) a logged statement of the script
+    /// caused (a Fire, a property write, a fire* call: the thread's `at` is
+    /// in script code), never the engine or the logger's simulation: a
+    /// replay makes the same calls, so a run counter picks the right run.
+    pub script_fired: HashSet<u32>,
     /// Synthetic run (tid) -> the values its function was called with
     /// (self, key for an __index; the arguments after the function for a
     /// pcall): in its body they are written as its parameters.
@@ -307,6 +312,8 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         }
         if let Some(label) = &t.simulated {
             a.simulated.insert(t.tid, label.clone());
+        } else if t.how == SpawnHow::Callback && t.at.closure.is_some() && t.at.line > 0 {
+            a.script_fired.insert(t.tid);
         }
     }
     hook_runs_seen(log, &mut a.hook_ran);

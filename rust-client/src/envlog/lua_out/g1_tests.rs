@@ -86,5 +86,45 @@ fn a_probed_c_method_keeps_the_object_it_was_read_off() {
     assert!(!t.contains("Vector3.new(1, 2, 3).IsAncestorOf"), "{t}");
 }
 
+fn bindable_with_handler(fired_by_script: bool) -> EnvLog {
+    let mut b = B::new("fire.lua");
+    let be = inst("iref:local:1", "BindableEvent", vec![seg("BindableEvent", SegVia::NilParent, "BindableEvent")]);
+    let sig = Value::Userdata { vid: 10, ty: "RBXScriptSignal".into() };
+    let h = func(11, None, 3, &["v"]);
+    b.ev(1, 2, call(builtin("Instance.new"), None, vec![s("BindableEvent")], Some(vec![be.clone()])));
+    b.ev(1, 3, EventKind::Index { target: be.clone(), key: "Event".into(), value: sig.clone() });
+    b.ev(1, 3, EventKind::Connect { signal: sig, how: ConnectHow::Connect, func: h.clone(), conn: Value::Conn { vid: 12 } });
+    for (k, (v, tag)) in [("x", "QA_03"), ("y", "QA_04"), ("x", "QA_03")].iter().enumerate() {
+        let tid = 2 + k as u32;
+        b.ev(1, 9, call(method("BindableEvent", "Fire"), Some(be.clone()), vec![s(v)], None));
+        b.thread(tid, 1, SpawnHow::Callback, h.clone());
+        if fired_by_script {
+            b.log.threads.last_mut().unwrap().at = Caller { chunk: 0, line: 9, func: None, linedefined: 1, closure: Some(1), within: None, hook: None };
+        }
+        let e = b.ev(tid, 4, call(builtin("print"), None, vec![s(tag), n(k as f64 + 1.0)], None));
+        e.caller.closure = Some(11);
+    }
+    b.log
+}
+
+/// E2 #21: a handler whose runs the script's own Fire calls caused gets a
+/// run counter, so each Fire replays its own run (3 prints, not 9).
+#[test]
+fn handler_runs_fired_by_the_script_get_a_run_counter() {
+    let out = render_ok(&bindable_with_handler(true));
+    let t = &out.text;
+    assert!(t.contains("R.runs_"), "{t}");
+    assert!(t.contains("== 2 then -- run 2"), "{t}");
+    assert!(!t.contains("replaying this body runs every run"), "{t}");
+}
+
+/// A handler the engine fired (no script caller) keeps the plain listing:
+/// on replay it may run for events the log never saw.
+#[test]
+fn engine_fired_handler_runs_get_no_counter() {
+    let out = render_ok(&bindable_with_handler(false));
+    let t = &out.text;
+    assert!(!t.contains("R.runs_"), "{t}");
+}
 
 

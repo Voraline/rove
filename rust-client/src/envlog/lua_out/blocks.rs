@@ -2857,11 +2857,12 @@ impl<'a> Renderer<'a> {
             }
         }
         // Only a function the logged statements call (a metamethod, a
-        // pcall'd or wrapped function) gets a run counter: a hook or a
-        // handler also runs for calls and events the log never saw, so
-        // counting its calls on replay picks the wrong run.
+        // pcall'd or wrapped function, a handler every run of which a
+        // logged statement fired: `be:Fire(x)`) gets a run counter: a hook
+        // or an engine-fired handler also runs for calls and events the log
+        // never saw, so counting its calls on replay picks the wrong run.
         let is_hook = matches!(&group.func, Some(Value::Func { vid, .. }) if self.an.hook_ran.contains_key(vid));
-        let guardable = !is_hook && tids.iter().all(|t| *t >= super::analyze::SYNTH_TID);
+        let guardable = !is_hook && tids.iter().all(|t| *t >= super::analyze::SYNTH_TID || self.an.script_fired.contains(t));
         if texts.len() == 1 && segs.len() == 1 {
             let c = texts.pop().unwrap_or_default();
             self.put_captured(&c, 0, false);
