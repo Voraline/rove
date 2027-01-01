@@ -860,6 +860,18 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
             if events[i].caller.line != events[j].caller.line || a.absorbed.contains(&i) {
                 continue;
             }
+            // A plain value (a number, a string) read through an __index
+            // whose body is not in the log (no logged calls, so no run
+            // returns it) is written as itself, the read kept as its own
+            // statement: `print(proxy["]]"])` replayed nil (qa18).
+            let tv = match &events[i].kind {
+                EventKind::Index { target: Value::Table { vid, .. } | Value::Ref { vid }, .. } => *vid,
+                _ => 0,
+            };
+            let body_returns = mm_by_table.get(&tv).is_some_and(|l| l.iter().any(|(n, f)| n == "__index" && synthetic.values().any(|v| v == f)));
+            if !body_returns && matches!(value, Value::Nil | Value::Bool { .. } | Value::Num { .. } | Value::Str { cut: false, taint: None, redacted: None, .. }) {
+                continue;
+            }
             if let Some(p) = args.iter().position(|x| x == value) {
                 a.absorbed.insert(i);
                 a.read_arg.insert(j, (i, p));

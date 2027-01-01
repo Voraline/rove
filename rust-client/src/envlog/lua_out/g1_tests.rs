@@ -210,3 +210,39 @@ fn counted_yields_are_made_that_many_times() {
     let t = &out.text;
     assert!(t.contains("for _ = 1, 105 do coroutine.yield(true, 27) end"), "{t}");
 }
+
+fn proxy_read(with_body: bool) -> EnvLog {
+    let mut b = B::new("proxy.lua");
+    let mm = func(20, Some("__index"), 3, &["_", "k"]);
+    let t = Value::Table { vid: 10, array: vec![], hash: vec![], more: 0, depth_cut: false, mt: None };
+    let mt = Value::Table { vid: 11, array: vec![], hash: vec![(s("__index"), mm)], more: 0, depth_cut: false, mt: None };
+    b.ev(1, 3, call(builtin("setmetatable"), None, vec![t.clone(), mt.clone()], Some(vec![t.clone()])));
+    let with_mt = Value::Table { vid: 10, array: vec![], hash: vec![], more: 0, depth_cut: false, mt: Some(Box::new(mt)) };
+    b.ev(1, 4, EventKind::Index { target: with_mt, key: "]]".into(), value: n(2.0) });
+    if with_body {
+        let e = b.ev(1, 3, call(builtin("print"), None, vec![s("__index:"), s("]]")], None));
+        e.caller.closure = Some(20);
+    }
+    b.ev(1, 4, call(builtin("print"), None, vec![s("QA_05 idx"), n(2.0)], None));
+    b.log
+}
+
+/// qa18: a plain value read through an __index whose body the log does not
+/// have is passed as itself (`proxy["]]"]` replayed nil: the stub returns
+/// nothing); the read stays, as its own statement.
+#[test]
+fn a_plain_value_from_a_bodyless_index_is_passed_as_itself() {
+    let out = render_ok(&proxy_read(false));
+    let t = &out.text;
+    assert!(t.contains("print(\"QA_05 idx\", 2)"), "{t}");
+    assert!(t.contains("local _ = proxy[\"]]\"]"), "{t}");
+}
+
+/// The owner's env test: an __index whose run is in the log (and returns
+/// the value) keeps `print(proxy.Key)`, its trigger, in the call.
+#[test]
+fn a_value_from_an_index_with_a_logged_body_stays_in_the_call() {
+    let out = render_ok(&proxy_read(true));
+    let t = &out.text;
+    assert!(t.contains("print(\"QA_05 idx\", proxy[\"]]\"])"), "{t}");
+}
