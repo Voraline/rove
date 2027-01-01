@@ -385,6 +385,9 @@ pub struct Renderer<'a> {
     call_ix: usize,
     // scopes
     fn_stack: Vec<u32>,
+    /// The block each open function body is (a hook's `return` fallback
+    /// only goes straight in a function's own body).
+    fn_blocks: Vec<u32>,
     block_stack: Vec<u32>,
     next_fn: u32,
     next_block: u32,
@@ -453,6 +456,7 @@ impl<'a> Renderer<'a> {
             dec,
             call_ix: 0,
             fn_stack: Vec::new(),
+            fn_blocks: Vec::new(),
             block_stack: Vec::new(),
             next_fn: 0,
             next_block: 0,
@@ -533,11 +537,13 @@ impl<'a> Renderer<'a> {
         }
         self.fn_stack.push(id);
         self.open_block();
+        self.fn_blocks.push(self.cur_block());
     }
 
     fn close_fn(&mut self) {
         self.close_block();
         self.fn_stack.pop();
+        self.fn_blocks.pop();
     }
 
     fn open_block(&mut self) {
@@ -1127,6 +1133,13 @@ impl<'a> Renderer<'a> {
                     _ => e,
                 }
             }
+            // newcclosure(f) written in the hook call itself (its own call
+            // absorbed, see Analysis::inline_wrap).
+            Value::Func { vid, .. } if self.an.inline_wrap.contains_key(vid) => {
+                let inner = self.an.inline_wrap[vid].clone();
+                let f = self.val(&inner, seq);
+                Expr::p(format!("newcclosure({})", f.s))
+            }
             // The original hookfunction returned: the name it was bound to
             // (written as the hooked function's name it would run the hook).
             Value::Func { vid, kind: FuncKind::Executor | FuncKind::Builtin | FuncKind::C, .. } if self.an.hook_orig.contains(vid) && self.lookup(&[VKey::Vid(*vid)]).is_some() => {
@@ -1304,6 +1317,8 @@ impl<'a> Renderer<'a> {
             let hit = match (a, v) {
                 (Value::Str { s: x, .. }, Value::Str { s: y, .. }) => x == y && !x.is_empty(),
                 (Value::Num { v: x }, Value::Num { v: y }) => x == y,
+                // A hook run's self (the Instance the logged call was on).
+                (Value::Instance { iref: x, .. }, Value::Instance { iref: y, .. }) => x == y,
                 _ => id(a).is_some() && id(a) == id(v),
             };
             if hit {
@@ -2792,6 +2807,9 @@ impl<'a> Renderer<'a> {
         let mut real_thread: Vec<Option<u32>> = Vec::new();
         for (k, tid) in tids.iter().enumerate() {
             let mut sig = self.an.sig.get(tid).copied().unwrap_or(0);
+            if self.an.run_ret_empty.contains(tid) {
+                sig ^= 0x5bd1_e995_u64.rotate_left(29);
+            }
             // What the run returned is part of what it did.
             if let Some(r) = self.an.run_ret.get(tid) {
                 use std::hash::{Hash, Hasher};
@@ -2862,7 +2880,52 @@ impl<'a> Renderer<'a> {
             by_sig.insert(sig, id);
             run_ids.push(Some(id));
         }
+        // A hook with its original known: each run with the logged call that
+        // ran it replays for that call only, the rest pass to the original.
+        // (Conditions in both passes: they name bindings.)
+        let hook = match &group.func {
+            Some(Value::Func { vid, params, vararg, .. }) => self.an.hooks.get(vid).filter(|h| h.orig.is_some()).map(|h| (h.clone(), params.clone(), *vararg)),
+            _ => None,
+        };
+        let mut dispatch: Option<(String, String, Vec<bool>, Vec<Option<String>>, Vec<bool>)> = None;
+        // Only straight in the function's own body: a `return` anywhere else
+        // (a top-level block for a hook the log saw no owner of) would end
+        // the replay there.
+        let in_body = !self.fn_blocks.is_empty() && self.fn_blocks.last() == Some(&self.cur_block());
+        if let Some((h, params, vararg)) = hook.as_ref().filter(|_| in_body) {
+            let orig = h.orig.unwrap_or_default();
+            let orig_name = self.lookup(&[VKey::Vid(orig)]);
+            let mut pass = Vec::with_capacity(tids.len());
+            let mut conds = Vec::with_capacity(tids.len());
+            let mut merge = Vec::with_capacity(tids.len());
+            for tid in &tids {
+                let (p, m) = self.hook_run_shape(*tid, orig);
+                pass.push(p);
+                merge.push(m);
+                conds.push(self.hook_run_cond(h, params, *vararg, *tid));
+            }
+            // No run with the call that ran it: nothing to dispatch on; the
+            // runs render as a plain body (as before).
+            let any_cond = conds.iter().any(Option::is_some);
+            if let (Mode::Print, Some(on), true) = (self.mode, orig_name, any_cond) {
+                let mut call: Vec<String> = params.iter().filter(|p| is_ident(p)).cloned().collect();
+                if call.len() != params.len() {
+                    call.clear();
+                }
+                if *vararg || call.is_empty() {
+                    call.push("...".into());
+                }
+                if !on.is_empty() {
+                    dispatch = Some((on.clone(), format!("return {on}({})", call.join(", ")), pass, conds, merge));
+                }
+            }
+        }
         if !print {
+            return;
+        }
+        if let Some((on, fallback, pass, conds, merge)) = dispatch {
+            let empty: Vec<bool> = tids.iter().map(|t| self.an.run_ret_empty.contains(t)).collect();
+            self.put_hook_dispatch(&on, &fallback, &run_ids, &mut texts, &pass, &conds, &merge, &empty);
             return;
         }
         // Runs in a row that read the same: (text, first run, last run), 1-based.
@@ -2877,7 +2940,7 @@ impl<'a> Renderer<'a> {
         // pcall'd or wrapped function) gets a run counter: a hook or a
         // handler also runs for calls and events the log never saw, so
         // counting its calls on replay picks the wrong run.
-        let is_hook = matches!(&group.func, Some(Value::Func { vid, .. }) if self.an.hook_ran.contains_key(vid));
+        let is_hook = matches!(&group.func, Some(Value::Func { vid, .. }) if self.an.hook_ran.contains_key(vid) || self.an.hooks.contains_key(vid));
         let guardable = !is_hook && tids.iter().all(|t| *t >= super::analyze::SYNTH_TID);
         if texts.len() == 1 && segs.len() == 1 {
             let c = texts.pop().unwrap_or_default();
@@ -2956,6 +3019,188 @@ impl<'a> Renderer<'a> {
                 self.push_line(format!("-- ({more} more runs with other calls not shown; see the timeline)"), None);
             }
         }
+    }
+
+    /// A hook run's shape: (it only passed its call to the original and
+    /// returned what that gave; its last statement is the original's call
+    /// whose result is what it returned).
+    fn hook_run_shape(&self, tid: u32, orig: Vid) -> (bool, bool) {
+        let Some(list) = self.an.thread_events.get(&tid) else { return (false, false) };
+        let args = self.an.run_args.get(&tid);
+        let ret = self.an.run_ret.get(&tid);
+        let empty = self.an.run_ret_empty.contains(&tid);
+        // What the run did that shows: not reads, getnamecallmethod(), the
+        // env lookups (getfenv(n)) or left-out plumbing.
+        let shows = |i: &usize| {
+            !self.an.absorbed.contains(i)
+                && !self.an.plumbing.contains(i)
+                && match &self.log.events[*i].kind {
+                    EventKind::ImportRead { .. } | EventKind::GlobalRead { .. } | EventKind::EnvRead { .. } => false,
+                    EventKind::Call { callee, args, .. } => {
+                        callee_name(callee) != Some("getnamecallmethod") && !(callee_name(callee) == Some("getfenv") && args.iter().all(|a| matches!(a, Value::Num { .. })))
+                    }
+                    _ => true,
+                }
+        };
+        let mut calls = list.iter().filter(|i| shows(i)).map(|&i| &self.log.events[i].kind);
+        let last = list.iter().rev().find(|i| shows(i)).map(|&i| &self.log.events[i].kind);
+        let is_orig = |c: &Callee| matches!(c, Callee::Unknown { vid } | Callee::ScriptFunc { vid, .. } if *vid == orig);
+        // The same value: a function read off an object and the one the
+        // original returned can differ in how they were named.
+        let same = |x: &Value, v: &Value| {
+            x == v
+                || match (x, v) {
+                    (Value::Func { vid: a, .. } | Value::Ref { vid: a }, Value::Func { vid: b, .. } | Value::Ref { vid: b }) => a == b,
+                    _ => false,
+                }
+        };
+        let gave = |r: &Option<Vec<Value>>| match (ret, r.as_deref()) {
+            (Some(v), Some([x, ..])) => same(x, v),
+            (None, Some([])) => empty,
+            (None, _) => !empty && ret.is_none(),
+            _ => false,
+        };
+        let merge = matches!(last, Some(EventKind::Call { callee, ret: r, .. }) if is_orig(callee) && ret.is_some() && gave(r));
+        let pass = match (calls.next(), calls.next()) {
+            (Some(EventKind::Call { callee, args: a, ret: r, .. }), None) => is_orig(callee) && args.is_some_and(|x| x == a) && gave(r),
+            _ => false,
+        };
+        (pass, merge)
+    }
+
+    /// When a hook run replays: the logged call that ran it, as a test of
+    /// the hook's parameters (the namecall method, self, the key / the
+    /// first arguments). None: the log has no call for it.
+    fn hook_run_cond(&mut self, h: &super::analyze::HookInfo, params: &[String], vararg: bool, tid: u32) -> Option<String> {
+        let args = self.an.run_args.get(&tid)?.clone();
+        let lit = |v: &Value| match v {
+            Value::Str { s, cut: false, bin: false, redacted: None, .. } if s.len() <= 80 => Some(lua_string(s)),
+            Value::Num { v } => Some(num(*v)),
+            Value::Bool { v } => Some(if *v { "true".into() } else { "false".into() }),
+            _ => None,
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if h.which == "__namecall" {
+            if let Some(EventKind::Call { callee: Callee::Method { method, .. }, .. }) = self.an.hook_run_of.get(&tid).map(|&f| &self.log.events[f].kind) {
+                parts.push(format!("getnamecallmethod() == {}", lua_string(method)));
+            }
+        }
+        let upto = match h.which.as_str() {
+            "__namecall" => 1,
+            "__index" | "__newindex" => 2,
+            _ => 2,
+        };
+        for (k, a) in args.iter().enumerate().take(upto) {
+            let p = match params.get(k) {
+                Some(p) if is_ident(p) => p.clone(),
+                Some(_) => break,
+                // A `function(...)` hook: its arguments by position.
+                None if vararg => format!("(select({}, ...))", k + 1 - params.len()),
+                None => break,
+            };
+            let x = match a {
+                Value::Instance { .. } => {
+                    let (keys, _) = self.keys_of(a);
+                    self.lookup(&keys).filter(|n| !n.is_empty() || self.mode == Mode::Plan)
+                }
+                v => lit(v),
+            };
+            if let Some(x) = x {
+                parts.push(format!("{p} == {x}"));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" and "))
+    }
+
+    /// A hook's body as one branch per distinct run with the logged call
+    /// that ran it (print pass), then the fallback: every other call goes to
+    /// the original (calls the log did not see, runs that only passed on).
+    #[allow(clippy::too_many_arguments)]
+    fn put_hook_dispatch(&mut self, orig: &str, fallback: &str, run_ids: &[Option<usize>], texts: &mut [Captured], pass: &[bool], conds: &[Option<String>], merge: &[bool], empty: &[bool]) {
+        // text id -> (runs 1-based, conditions, merge the last call into the return, an empty return)
+        let mut order: Vec<usize> = Vec::new();
+        let mut info: HashMap<usize, (Vec<usize>, Vec<String>, bool, bool, bool)> = HashMap::new();
+        let mut hidden = 0usize;
+        for (k, id) in run_ids.iter().enumerate() {
+            let Some(id) = id else {
+                hidden += 1;
+                continue;
+            };
+            if pass.get(k).copied().unwrap_or(false) {
+                continue;
+            }
+            let e = info.entry(*id).or_insert_with(|| {
+                order.push(*id);
+                (Vec::new(), Vec::new(), merge.get(k).copied().unwrap_or(false), false, false)
+            });
+            e.0.push(k + 1);
+            match conds.get(k).cloned().flatten() {
+                Some(c) if !e.1.contains(&c) => e.1.push(c),
+                Some(_) => {}
+                None => e.3 = true,
+            }
+        }
+        let runs_label = |r: &[usize]| match r {
+            [a] => format!("run {a}"),
+            [a, b] => format!("runs {a}, {b}"),
+            [a, .., z] => format!("runs {a}-{z} ({} of them)", r.len()),
+            [] => String::new(),
+        };
+        let mut first = true;
+        let mut unseen: Vec<usize> = Vec::new();
+        for id in &order {
+            let (runs, cs, m, no_cond, _) = info[id].clone();
+            if cs.is_empty() {
+                unseen.push(*id);
+                continue;
+            }
+            let kw = if first { "if" } else { "elseif" };
+            first = false;
+            let test = if cs.len() > 6 { format!("{} --[[ +{} more ]]", cs[..6].join(" or "), cs.len() - 6) } else { cs.iter().map(|c| if cs.len() > 1 { format!("({c})") } else { c.clone() }).collect::<Vec<_>>().join(" or ") };
+            let more = if no_cond { ", and calls the log did not see" } else { "" };
+            self.push_line(format!("{kw} {test} then -- {}{more}", runs_label(&runs)), None);
+            let mut c = std::mem::take(&mut texts[*id]);
+            let saved = c.lines.clone();
+            // `orig(...)` then `return v` of its result: `return orig(...)`.
+            let code_ix: Vec<usize> = c.lines.iter().enumerate().filter(|(_, l)| !l.trim_start().starts_with("--")).map(|(i, _)| i).collect();
+            if let [.., a, b] = code_ix[..] {
+                let (la, lb) = (c.lines[a].trim_start().to_string(), c.lines[b].trim_start().to_string());
+                if m && lb.starts_with("return ") && la.starts_with(&format!("{orig}(")) {
+                    let ind = c.lines[a][..c.lines[a].len() - la.len()].to_string();
+                    c.lines[a] = format!("{ind}return {la}");
+                    c.lines.remove(b);
+                    c.map.retain(|(l, _)| *l as usize != b);
+                    for (l, _) in c.map.iter_mut() {
+                        if *l as usize > b {
+                            *l -= 1;
+                        }
+                    }
+                    c.ranges.clear();
+                }
+            }
+            let ends = c.lines.iter().rev().find(|l| !l.trim_start().starts_with("--")).is_some_and(|l| l.trim_start().starts_with("return"));
+            self.put_captured(&c, 1, false);
+            if !ends && runs.iter().any(|r| empty.get(r - 1).copied().unwrap_or(false)) {
+                self.push_line("\treturn".into(), None);
+            }
+            c.lines = saved;
+            texts[*id] = c;
+        }
+        if !first {
+            self.push_line("end".into(), None);
+        }
+        for id in unseen {
+            let runs = info[&id].0.clone();
+            self.push_line(format!("-- {} (called from code the log did not see; not replayed):", runs_label(&runs)), None);
+            let c = std::mem::take(&mut texts[id]);
+            let commented = Captured { lines: c.lines.iter().map(|l| format!("-- {}", l.trim_start())).collect(), map: Vec::new(), ranges: Vec::new(), stmts: 0 };
+            self.put_captured(&commented, 0, false);
+            texts[id] = c;
+        }
+        if hidden > 0 {
+            self.push_line(format!("-- ({hidden} more runs with other calls not shown; see the timeline)"), None);
+        }
+        self.push_line(format!("{fallback} -- every other call: the original, as the runs above that only passed the call on"), None);
     }
 
     /// Where the output is now, to capture what comes after.

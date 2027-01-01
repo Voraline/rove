@@ -89,6 +89,22 @@ pub struct Analysis {
     pub run_ret: HashMap<u32, Value>,
     /// Synthetic run -> a note for its end (why its return is not shown).
     pub run_note: HashMap<u32, String>,
+    /// Hook runs (synthetic) that returned nothing to the logged call that
+    /// ran them (a blocked FireServer): `return` ends them.
+    pub run_ret_empty: HashSet<u32>,
+    /// Hook replacement vid (the script function; newcclosure's inner one)
+    /// -> what it hooked: the metamethod ("__namecall", "__index", ...) or
+    /// "function" (hookfunction), the hooked function's name, and the
+    /// original the hook call returned. Its runs with a logged call that ran
+    /// them replay one per call (dispatched on that call's arguments).
+    pub hooks: HashMap<Vid, HookInfo>,
+    /// Hook run (synthetic tid) -> the logged event that ran it.
+    pub hook_run_of: HashMap<u32, usize>,
+    /// newcclosure(f) handed straight to hookmetamethod / hookfunction and
+    /// used nowhere else: its call is absorbed and the hook call writes
+    /// `newcclosure(function ... end)` in place, so the hook's body is
+    /// where the original it calls gets bound (wrapper vid -> f).
+    pub inline_wrap: HashMap<Vid, Value>,
     /// Call event -> (the metamethod read whose value it was handed, the
     /// argument): `print(proxy.Key)` instead of a read then print("v").
     pub read_arg: HashMap<usize, (usize, usize)>,
@@ -133,6 +149,36 @@ fn canonical_name(c: &Callee) -> Option<&str> {
         Callee::Executor { name, .. } => Some(name),
         other => callee_name(other),
     }
+}
+
+/// The newcclosure call (before `j`, same thread) that made `w`, when no
+/// other event holds `w` (it was only handed to the hook call at `j`).
+fn wrap_call_alone(events: &[Event], j: usize, w: Vid) -> Option<usize> {
+    let holds = |v: &Value| matches!(v, Value::Func { vid, .. } | Value::Ref { vid } if *vid == w);
+    let tid = events[j].tid;
+    let i = (j.saturating_sub(64)..j).rev().find(|&i| {
+        events[i].tid == tid
+            && matches!(&events[i].kind, EventKind::Call { callee, ret: Some(r), .. } if canonical_name(callee) == Some("newcclosure") && r.first().is_some_and(holds))
+    })?;
+    let used = events.iter().enumerate().any(|(k, e)| {
+        k != i
+            && k != j
+            && match &e.kind {
+                EventKind::Call { args, ret, self_, .. } => args.iter().any(holds) || ret.as_deref().is_some_and(|r| r.iter().any(holds)) || self_.as_ref().is_some_and(holds),
+                EventKind::Index { value, .. } | EventKind::NewIndex { value, .. } | EventKind::GlobalWrite { value, .. } | EventKind::EnvWrite { value, .. } | EventKind::EnvRead { value, .. } => holds(value),
+                EventKind::Connect { func, .. } | EventKind::Spawn { func, .. } => holds(func),
+                EventKind::Repeat { .. } => false,
+                _ => false,
+            }
+    });
+    (!used).then_some(i)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HookInfo {
+    pub which: String,
+    pub target: Option<String>,
+    pub orig: Option<Vid>,
 }
 
 fn func_vid(v: &Value) -> Option<Vid> {
@@ -565,16 +611,62 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     // A hook replacement (hookfunction / hookmetamethod) runs wherever the
     // hooked function is called, on any thread: its body is its own from the
     // hook call on. Each stretch of it on a thread is one run.
-    let mut hook_at: HashMap<Vid, u64> = HashMap::new();
+    // newcclosure(f) / clonefunction(f) / setfenv(f, env) -> f.
+    let mut wrapped_val: HashMap<Vid, Value> = HashMap::new();
     for e in events.iter() {
-        if let EventKind::Call { callee, args, .. } = &e.kind {
-            if canonical_name(callee).is_some_and(|n| matches!(n, "hookfunction" | "hookmetamethod" | "replaceclosure")) {
-                // Not the target (argument 1): the replacement.
-                for v in args.iter().skip(1) {
-                    if let Value::Func { vid, kind: crate::envlog::model::FuncKind::Script | crate::envlog::model::FuncKind::LoadedChunk { .. }, .. } = v {
-                        hook_at.entry(*vid).or_insert(e.seq);
-                        synth_func.entry(*vid).or_insert_with(|| v.clone());
+        if let EventKind::Call { callee, args, ret: Some(ret), .. } = &e.kind {
+            if canonical_name(callee).is_some_and(|n| matches!(n, "newcclosure" | "clonefunction" | "setfenv" | "newlclosure" | "protect_function")) {
+                if let (Some(inner), Some(outer)) = (args.first().and_then(func_vid), ret.first().and_then(func_vid)) {
+                    if inner != outer {
+                        a.wraps.insert(outer, inner);
+                        if let Some(v @ Value::Func { kind: crate::envlog::model::FuncKind::Script | crate::envlog::model::FuncKind::LoadedChunk { .. }, .. }) = args.first() {
+                            wrapped_val.insert(outer, v.clone());
+                        }
                     }
+                }
+            }
+        }
+    }
+    let mut hook_at: HashMap<Vid, u64> = HashMap::new();
+    for (j, e) in events.iter().enumerate() {
+        if let EventKind::Call { callee, args, ret, .. } = &e.kind {
+            let Some(name) = canonical_name(callee).filter(|n| matches!(*n, "hookfunction" | "hookmetamethod" | "replaceclosure")) else { continue };
+            if let Some(Value::Func { vid: w, kind: crate::envlog::model::FuncKind::C, .. }) = args.iter().skip(1).find(|v| matches!(v, Value::Func { kind: crate::envlog::model::FuncKind::C, .. })) {
+                if let Some(inner) = wrapped_val.get(w) {
+                    if let Some(i) = wrap_call_alone(events, j, *w) {
+                        a.absorbed.insert(i);
+                        a.inline_wrap.insert(*w, inner.clone());
+                    }
+                }
+            }
+            // Not the target (argument 1): the replacement (the script
+            // function a newcclosure(...) replacement wraps).
+            for v in args.iter().skip(1) {
+                let v = match v {
+                    Value::Func { vid, kind: crate::envlog::model::FuncKind::C, .. } => match wrapped_val.get(vid) {
+                        Some(inner) => inner,
+                        None => continue,
+                    },
+                    v => v,
+                };
+                if let Value::Func { vid, kind: crate::envlog::model::FuncKind::Script | crate::envlog::model::FuncKind::LoadedChunk { .. }, .. } = v {
+                    hook_at.entry(*vid).or_insert(e.seq);
+                    synth_func.entry(*vid).or_insert_with(|| v.clone());
+                    a.hooks.entry(*vid).or_insert_with(|| HookInfo {
+                        which: if name == "hookmetamethod" {
+                            match args.get(1) {
+                                Some(Value::Str { s, .. }) => s.clone(),
+                                _ => "?".into(),
+                            }
+                        } else {
+                            "function".into()
+                        },
+                        target: match args.first() {
+                            Some(Value::Func { name: Some(n), .. }) if name != "hookmetamethod" => Some(n.clone()),
+                            _ => None,
+                        },
+                        orig: ret.as_deref().and_then(|r| r.first()).and_then(func_vid),
+                    });
                 }
             }
         }
@@ -602,18 +694,6 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     }
     for (t, l) in &mm_by_table {
         a.mm_tables.insert(*t, l.iter().map(|(n, _)| n.clone()).collect());
-    }
-    // newcclosure(f) / clonefunction(f) / setfenv(f, env) -> f.
-    for e in events.iter() {
-        if let EventKind::Call { callee, args, ret: Some(ret), .. } = &e.kind {
-            if canonical_name(callee).is_some_and(|n| matches!(n, "newcclosure" | "clonefunction" | "setfenv" | "newlclosure" | "protect_function")) {
-                if let (Some(inner), Some(outer)) = (args.first().and_then(func_vid), ret.first().and_then(func_vid)) {
-                    if inner != outer {
-                        a.wraps.insert(outer, inner);
-                    }
-                }
-            }
-        }
     }
     // A VM's per-closure wrapper (`vm_wrappers`): its pcall of the closure
     // that runs the script's code, and its raising the caught error again,
@@ -656,7 +736,7 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         // The kept event just before each moved run opened (what ran it).
         let mut run_from: Vec<Option<usize>> = Vec::new();
         // Hook runs: (vid, events), one entry per contiguous stretch.
-        let mut hook_runs: Vec<(Vid, Vec<usize>)> = Vec::new();
+        let mut hook_runs: Vec<(Vid, Vec<usize>, Option<usize>)> = Vec::new();
         let mut open_run: Option<usize> = None;
         let mut keep: Vec<usize> = Vec::with_capacity(list.len());
         let mut prev: Option<usize> = None;
@@ -694,7 +774,9 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                     Some(r) if hook_runs[r].0 == c => hook_runs[r].1.push(i),
                     _ => {
                         open_run = Some(hook_runs.len());
-                        hook_runs.push((c, vec![i]));
+                        // The thread's own event just before it: the call
+                        // (or read) that ran it, when the log has that.
+                        hook_runs.push((c, vec![i], keep.last().copied()));
                     }
                 }
                 continue;
@@ -758,9 +840,61 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         }
         a.thread_events.insert(*tid, keep);
         let mut by_vid: Vec<(Vid, Vec<usize>, Option<usize>)> = moved.into_iter().zip(run_from).map(|((v, l), f)| (v, l, f)).collect();
-        by_vid.extend(hook_runs.into_iter().map(|(v, l)| (v, l, None)));
+        let hook_from: HashMap<usize, Option<usize>> = hook_runs.iter().map(|(_, l, f)| (l[0], *f)).collect();
+        by_vid.extend(hook_runs.into_iter().map(|(v, l, _)| (v, l, None)));
         by_vid.sort_by_key(|(_, l, _)| l[0]);
         for (vid, l, from) in by_vid {
+            // A hook's run and the logged call that ran it: what it was
+            // called with and returned (its replay dispatches on them).
+            if let (Some(h), Some(Some(f))) = (a.hooks.get(&vid), hook_from.get(&l[0])) {
+                let fe = &events[*f];
+                let first_method = l.iter().find_map(|&i| match &events[i].kind {
+                    EventKind::Call { callee, ret: Some(r), .. } if canonical_name(callee) == Some("getnamecallmethod") => match r.first() {
+                        Some(Value::Str { s, .. }) => Some(s.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let key = |k: &str| Value::Str { s: k.to_string(), len: k.len() as u64, cut: false, sha256: None, taint: None, redacted: None, bin: false };
+                let got: Option<(Vec<Value>, Option<&Vec<Value>>)> = match (h.which.as_str(), &fe.kind) {
+                    ("__namecall", EventKind::Call { callee: Callee::Method { method, through_hook: true, .. }, self_: Some(sv), args, ret, .. })
+                        if first_method.as_deref().is_none_or(|m| m == method) =>
+                    {
+                        let mut v = vec![sv.clone()];
+                        v.extend(args.iter().cloned());
+                        Some((v, ret.as_ref()))
+                    }
+                    ("__index", EventKind::Index { target: t @ Value::Instance { .. }, key: k, value }) => {
+                        a.run_ret.insert(next_synth, value.clone());
+                        Some((vec![t.clone(), key(k)], None))
+                    }
+                    ("__newindex", EventKind::NewIndex { target: t @ Value::Instance { .. }, key: k, value, .. }) => Some((vec![t.clone(), key(k), value.clone()], None)),
+                    ("function", EventKind::Call { callee, self_, args, ret, .. }) if h.target.as_deref().is_some_and(|t| {
+                        let short = t.rsplit(['.', ':']).next().unwrap_or(t);
+                        callee_name(callee).is_some_and(|n| n == t || n == short) && !matches!(callee, Callee::ScriptFunc { .. } | Callee::Unknown { .. })
+                    }) => {
+                        let mut v: Vec<Value> = self_.iter().cloned().collect();
+                        v.extend(args.iter().cloned());
+                        Some((v, ret.as_ref()))
+                    }
+                    _ => None,
+                };
+                if let Some((args, ret)) = got {
+                    if !args.is_empty() {
+                        a.run_args.insert(next_synth, args);
+                    }
+                    match ret.map(|r| r.as_slice()) {
+                        Some([]) => {
+                            a.run_ret_empty.insert(next_synth);
+                        }
+                        Some([r, ..]) => {
+                            a.run_ret.insert(next_synth, r.clone());
+                        }
+                        None => {}
+                    }
+                    a.hook_run_of.insert(next_synth, *f);
+                }
+            }
             // What the run was called with, from the event that ran it.
             if let Some(fe) = from.map(|f| &events[f]) {
                 let mm = |t: &Value, name: &str| -> bool {
@@ -957,8 +1091,10 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         if a.func_group.is_empty() {
             break;
         }
-        let (func_group, groups, owner) = (&a.func_group, &a.groups, &mut a.owner);
+        let (func_group, groups, owner, inline_wrap) = (&a.func_group, &a.groups, &mut a.owner, &a.inline_wrap);
         handler_slots(&e.kind, &mut |v| {
+            // newcclosure(f) written inside the hook call: f's body goes there.
+            let v = inline_wrap.get(&v).and_then(func_vid).unwrap_or(v);
             if let Some(&g) = func_group.get(&v) {
                 // A thread's body cannot open inside itself.
                 if !groups[g].tids.contains(&e.tid) && owned_func_groups.insert(g) {

@@ -1223,7 +1223,7 @@
    ],
    "lua_contains": [
     "hookfunction(print, function(...) -- L5",
-    "\twritefile(\"hooked-print.txt\", \"through the print hook\") -- L6",
+    "\twritefile(\"hooked-print.txt\", ",
     "\tsetclipboard(\"namecall ReplicatedStorage\") -- L14",
     "\tidentifyexecutor() -- L22"
    ],
@@ -2205,6 +2205,54 @@
     "^-- algorithm: (?!unknown)"
    ]
   },
+  "s125-g2-namecall-hook-runs": {
+   "flags": [
+    "hook",
+    "remote"
+   ],
+   "output_contains": [
+    "G2N_01 namecall blocked:hooked-arg true",
+    "G2N_04 tag true"
+   ],
+   "lua_contains": [
+    "if getnamecallmethod() == \"FireServer\" and self == remoteEvent then",
+    "return old(self, ...) -- every other call"
+   ],
+   "lua_not_contains": [
+    "-- run 2",
+    "old(game, \"Workspace\")"
+   ],
+   "replay_output": true,
+   "kind": "surface",
+   "group": "hooks",
+   "notes": "E2 #3: a __namecall hook's runs replay one per call: the blocked FireServer run is a branch on getnamecallmethod() and self that returns nothing, the runs that only passed the call on are the fallback return old(self, ...), so every later namecall of the replay works (GetService, JSONEncode, SetAttribute, AddTag...).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
+  "s126-g2-index-hook-cclosure": {
+   "flags": [
+    "hook"
+   ],
+   "output_contains": [
+    "G2I_01 index SPOOFED G2IFolder",
+    "G2I_02 fired 5"
+   ],
+   "lua_contains": [
+    "return old(self, k) -- every other call"
+   ],
+   "lua_not_contains": [
+    "a function the log did not see being made",
+    "with the same calls"
+   ],
+   "replay_output": true,
+   "kind": "surface",
+   "group": "hooks",
+   "notes": "E2 #7: a newcclosure-wrapped __index hook: its runs are the wrapped function's body (the original it calls is the bound old, not 'a function the log did not see being made'), dispatched per read, with the fallback return old(self, k) so every other read of the replay gets its value (the handler's signal is read again after the hook).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
   "s13-crypt-encoding": {
    "flags": [],
    "flags_exact": true,
@@ -2858,7 +2906,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -2955,7 +3003,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -3055,7 +3103,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -3099,7 +3147,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside namecall hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside namecall hook\"",
     "^local old_2; old_2 = hookmetamethod\\(game, \"__index\"",
     "^task\\.spawn\\(function\\([^\\n]*\\n\\tprint\\(\"LT_50 spawned\"\\)",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
@@ -3199,7 +3247,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -3301,7 +3349,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -3403,7 +3451,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -3611,7 +3659,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],
@@ -3685,7 +3733,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],
@@ -3760,7 +3808,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],
@@ -3835,7 +3883,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],
@@ -3909,7 +3957,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],
@@ -3984,7 +4032,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],
