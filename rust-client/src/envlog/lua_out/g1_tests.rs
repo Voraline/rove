@@ -417,3 +417,25 @@ fn runs_differing_only_inside_a_pcall_are_not_folded() {
     assert!(!t.contains("started where the log could not see"), "{t}");
     assert!(t.contains("print(\"OB_25 key P\")"), "{t}");
 }
+
+/// Owner's OB test (OB_25 / OB_26 order): a handler whose runs the env
+/// logger's simulated input fired (InputBegan: no key, then KeyCode.P) gets
+/// the run counter: the replay's sandbox fires it again the same way, once
+/// per run, so the second run's print comes at the second press, not at
+/// the first.
+#[test]
+fn simulated_input_handler_runs_get_a_run_counter() {
+    let mut b = B::new("sim.lua");
+    let h = func(30, None, 3, &[]);
+    let sig = Value::Userdata { vid: 10, ty: "RBXScriptSignal".into() };
+    b.ev(1, 2, EventKind::Connect { signal: sig, how: ConnectHow::Connect, func: h.clone(), conn: Value::Conn { vid: 12 } });
+    for (tid, msg) in [(2u32, "no key"), (3u32, "OB_25 key P")] {
+        b.thread(tid, 1, SpawnHow::Callback, h.clone());
+        b.log.threads.last_mut().unwrap().simulated = Some("UserInputService.InputBegan(...)".into());
+        let e = b.ev(tid, 3, call(builtin("print"), None, vec![s(msg)], None));
+        e.caller.closure = Some(30);
+    }
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("R.runs_"), "{t}");
+}
