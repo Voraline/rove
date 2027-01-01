@@ -33,6 +33,7 @@ export function Voice() {
   const toast = useStore((s) => s.toast);
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
+  const [boost, setBoost] = useState(0);
   const ids = targets.filter((id) => instances.some((i) => i.id === id && live(i)));
   const off = !ids.length;
 
@@ -58,6 +59,7 @@ export function Voice() {
           const part = pcm.subarray(seq * CHUNK, (seq + 1) * CHUNK);
           await send({ op: "voice_clip", id: "voice-clip", clip, seq, last: (seq + 1) * CHUNK >= pcm.length, pcm: base64(part) });
         }
+        await action("gain", { db: boost });
         await action("play", { clip, talk_id: `t_${hex()}` });
       } finally {
         setBusy(false);
@@ -72,6 +74,14 @@ export function Voice() {
         <input className="input" type="file" accept="audio/*" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
         <button className="btn primary" disabled={off || !file || busy} onClick={play}>{busy ? "sending" : "play"}</button>
         <button className="btn" disabled={off} onClick={() => run(() => action("stop"))}>stop / mute</button>
+      </div>
+      <div className="row">
+        <span>boost +{boost} dB</span>
+        <input type="range" min={0} max={18} step={1} value={boost} onChange={(e) => {
+          const db = Number(e.target.value);
+          setBoost(db);
+          if (!off) void run(() => action("gain", { db }));
+        }} />
       </div>
       <div className="row">
         <button className="btn" disabled={off} onClick={() => run(() => action("status"))}>status</button>

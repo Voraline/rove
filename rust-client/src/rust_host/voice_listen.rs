@@ -55,7 +55,7 @@ pub(crate) fn request(_: &Lua, _: &WorldRef, verb: &str, _: &Json) -> Result<Jso
         "status" => off_status(),
         "stop" => json!({"stopped": false}),
         "events" => json!([]),
-        "clip_drop" | "scripts" => json!({}),
+        "clip_drop" | "scripts" | "gain" => json!({}),
         _ => return Err(UNAVAILABLE.into()),
     };
     Ok(json!({"ok": true, "values": [], "data": data}))
@@ -1216,7 +1216,7 @@ mod imp {
                 "status" => off_status(),
                 "stop" => json!({"stopped": false}),
                 "events" => json!([]),
-                "clip_drop" | "scripts" => json!({}),
+                "clip_drop" | "scripts" | "gain" => json!({}),
                 _ => return Err(UNAVAILABLE.into()),
             }
         } else {
@@ -1228,7 +1228,7 @@ mod imp {
     }
 
     fn request_inner(lua: &Lua, ctx: &WorldRef, st: &mut State, verb: &str, args: &Json) -> Result<Json, String> {
-        if st.user == 0 && !matches!(verb, "status" | "stop" | "events" | "clip_drop" | "scripts") {
+        if st.user == 0 && !matches!(verb, "status" | "stop" | "events" | "clip_drop" | "scripts" | "gain") {
             return Err("voice_not_connected: The game hasn't loaded a local player yet".into());
         }
         Ok(match verb {
@@ -1287,6 +1287,10 @@ mod imp {
                 }
                 status_event(st);
                 json!({})
+            }
+            "gain" => {
+                let db = args.get("db").and_then(Json::as_f64).ok_or("bad_request: gain needs db")?;
+                json!({"db": voice_ops::set_boost_db(db)})
             }
             "scripts" => {
                 let allow = args.get("allow").and_then(Json::as_bool).ok_or("bad_request: scripts needs allow: true or false")?;

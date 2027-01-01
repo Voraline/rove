@@ -974,7 +974,7 @@ async fn net_control(
 fn voice_send(state: State<'_, AppState>, ids: Vec<u32>, frame: Value) -> Res<()> {
     let allowed = match frame["op"].as_str() {
         Some("voice_clip") => true,
-        Some("live") => matches!(frame["action"].as_str(), Some("voice.play" | "voice.stop" | "voice.leave" | "voice.status" | "voice.scripts")),
+        Some("live") => matches!(frame["action"].as_str(), Some("voice.play" | "voice.stop" | "voice.leave" | "voice.status" | "voice.scripts" | "voice.gain")),
         _ => false,
     };
     if !allowed {

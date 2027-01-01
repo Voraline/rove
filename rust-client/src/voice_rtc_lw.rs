@@ -365,6 +365,7 @@ fn feed_clip(eng: &impl MicQueue, feeding: &mut Option<(Arc<Vec<i16>>, usize)>, 
     }
     let end = (*at + FEED_CHUNK).min(pcm.len());
     let mut chunk = pcm[*at..end].to_vec();
+    crate::voice_ops::boost(&mut chunk);
     voice_dsp::clamp(&mut chunk);
     *at += eng.push(&chunk);
     if *at >= pcm.len() {

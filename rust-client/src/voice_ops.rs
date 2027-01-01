@@ -70,6 +70,24 @@ pub(crate) fn set_capability_state(eligible: Option<bool>, state: &'static str) 
     }
 }
 
+static BOOST_DB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_boost_db(db: f64) -> f32 {
+    let db = (db as f32).clamp(0.0, 18.0);
+    BOOST_DB.store(db.to_bits(), Ordering::Release);
+    db
+}
+
+pub fn boost(samples: &mut [i16]) {
+    let db = f32::from_bits(BOOST_DB.load(Ordering::Acquire));
+    if db > 0.0 {
+        let gain = 10f32.powf(db / 20.0);
+        for s in samples {
+            *s = (*s as f32 * gain).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        }
+    }
+}
+
 pub fn handles(op: &str) -> bool {
     matches!(op, "voice_clip" | "voice_frames" | "voice_stop")
 }
