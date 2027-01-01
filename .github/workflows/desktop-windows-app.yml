@@ -29,8 +29,11 @@ env:
 jobs:
   app:
     runs-on: windows-2022
-    timeout-minutes: 240
+    timeout-minutes: 360
     steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Toolchains
@@ -59,10 +62,50 @@ jobs:
       - name: OpenSSL 3.5 static (rbx-rtcio)
         uses: ./.github/actions/openssl
 
-      - name: Build the session worker
+      - name: Restore libwebrtc
+        id: webrtc
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/webrtc-out
+          key: win-libwebrtc-${{ hashFiles('libwebrtc-sys/shim/**', 'libwebrtc-sys/patches/**', 'libwebrtc-sys/args-win-x64.gn', 'libwebrtc-sys/build-libwebrtc-win.ps1') }}
+
+      - name: Build libwebrtc
+        if: steps.webrtc.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          cargo build --locked --release --features embedded-worker --manifest-path terminal/Cargo.toml
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\dbghelp.dll")) {
+            $setup = Get-ChildItem "$env:ProgramData\Package Cache" -Recurse -Filter winsdksetup.exe | Sort-Object { $_.VersionInfo.FileVersion } | Select-Object -Last 1
+            if (-not $setup) { throw 'Windows SDK installer not found' }
+            Start-Process $setup.FullName -ArgumentList '/features OptionId.WindowsDesktopDebuggers /quiet /norestart' -Wait
+          }
+          $work = "$env:RUNNER_TEMP\w"
+          New-Item -ItemType Directory -Force $work | Out-Null
+          git config --global core.longpaths true
+          git clone -q --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$work\depot_tools"
+          $env:DEPOT_TOOLS_WIN_TOOLCHAIN = '0'
+          cmd /c "$work\depot_tools\bootstrap\win_tools.bat"
+          if ($LASTEXITCODE -ne 0) { throw 'depot_tools bootstrap failed' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File libwebrtc-sys\build-libwebrtc-win.ps1 -Work $work -Out "$env:RUNNER_TEMP\webrtc-out" -OpenSsl $env:RBX_OPENSSL_DIR -Jobs 4
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content "$work\build.log" -Tail 200
+            throw 'libwebrtc build failed'
+          }
+          Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+
+      - name: Save libwebrtc
+        if: steps.webrtc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/webrtc-out
+          key: ${{ steps.webrtc.outputs.cache-primary-key }}
+
+      - name: Build the session worker
+        shell: pwsh
+        env:
+          ROVE_LIBWEBRTC_DIR: ${{ runner.temp }}/webrtc-out
+        run: |
+          cargo build --locked --release --features embedded-worker,voice-listen --manifest-path terminal/Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw 'worker build failed' }
           New-Item -ItemType Directory -Force desktop/src-tauri/binaries | Out-Null
           Copy-Item terminal/target/release/rove-terminal.exe desktop/src-tauri/binaries/rove-session-worker-x86_64-pc-windows-msvc.exe -Force
