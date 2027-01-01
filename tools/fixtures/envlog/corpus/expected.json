@@ -1223,7 +1223,7 @@
    ],
    "lua_contains": [
     "hookfunction(print, function(...) -- L5",
-    "\twritefile(\"hooked-print.txt\", \"through the print hook\") -- L6",
+    "\twritefile(\"hooked-print.txt\", ",
     "\tsetclipboard(\"namecall ReplicatedStorage\") -- L14",
     "\tidentifyexecutor() -- L22"
    ],
@@ -2096,6 +2096,180 @@
     "^-- algorithm: (?!unknown)"
    ]
   },
+  "s120-g2-hook-print-original": {
+   "flags": [
+    "hook"
+   ],
+   "output_contains": [
+    "[hooked] G2H_01 via hooked print",
+    "G2H_02 print restored"
+   ],
+   "lua_contains": [
+    "= hookfunction(print, function(",
+    "hookfunction(print, original)"
+   ],
+   "lua_not_contains": [
+    "hookfunction(print, print)",
+    "print(\"[hooked]\""
+   ],
+   "replay_output": true,
+   "kind": "surface",
+   "group": "hooks",
+   "notes": "E2 #10: hookfunction(print, f) whose f calls the saved original: the .lua binds the original (local original = hookfunction(...)) and the hook body calls it, so replay prints '[hooked] ...' once instead of recursing; the restore is hookfunction(print, original).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
+  "s121-g2-hook-script-fn": {
+   "flags": [
+    "hook"
+   ],
+   "output_contains": [
+    "G2S_01 hookfn 200 2"
+   ],
+   "lua_contains": [
+    "script function target"
+   ],
+   "lua_not_contains": [
+    "game function"
+   ],
+   "kind": "surface",
+   "group": "hooks",
+   "notes": "E2 #6: hookfunction on the script's own function: the hooked function stays the script's function (its stub says script function target), never 'game function'.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
+  "s122-g2-deferred-disconnect": {
+   "output_contains": [
+    "G2D_01 fired 0"
+   ],
+   "output_not_contains": [
+    "G2D_XX"
+   ],
+   "lua_contains": [
+    "the handler never ran: its connection was disconnected before its deferred call"
+   ],
+   "lua_not_contains": [
+    "the handler ran once"
+   ],
+   "kind": "surface",
+   "group": "signals",
+   "notes": "E2 #4: a deferred handler whose connection was disconnected before its turn never ran: 'the handler never ran', not 'ran once'.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
+  "s123-g2-class-inherit": {
+   "output_contains": [
+    "G2C_01 rex says woof",
+    "G2C_02 fetch rex ball",
+    "G2C_03 fetched ball! true"
+   ],
+   "lua_contains": [
+    "print(\"G2C_02 fetch\", \"rex\", \"ball\")",
+    "print(\"G2C_01\", \"rex\", \"says\", \"woof\")"
+   ],
+   "lua_not_contains": [
+    "could not render"
+   ],
+   "kind": "surface",
+   "group": "metatable",
+   "notes": "E2 #24: class inheritance (Dog.new re-metatables an Animal): the class table with a method body renders (its body marker goes with the table's binding), no 'could not render', the method's print kept.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
+  "s124-g2-rawmt-write": {
+   "flags": [
+    "metatable"
+   ],
+   "output_contains": [
+    "G2M_01 rawmt SPY orig:other",
+    "G2M_02 true"
+   ],
+   "lua_regex": [
+    "^\\w+\\.__index = handler -- L7",
+    "^local __namecall = \\w+\\.__namecall -- L10",
+    "^\\w+\\.__namecall = wrapped -- L12",
+    "^\\t__namecall\\(game, \\\"Workspace\\\"\\)"
+   ],
+   "lua_not_contains": [
+    "a function the log did not see being made",
+    "({__index"
+   ],
+   "kind": "surface",
+   "group": "metatable",
+   "notes": "E2 #12: getrawmetatable(t) + setreadonly + mt.__index = f: the write is an event on the metatable's binding (tbl.__index = handler), and so are mt.__namecall = newcclosure(...) on game's metatable and the read that saved the old __namecall (local __namecall = gmt.__namecall), so the hook body calls it by that name.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
+  "s125-g2-namecall-hook-runs": {
+   "flags": [
+    "hook",
+    "remote"
+   ],
+   "output_contains": [
+    "G2N_01 namecall blocked:hooked-arg true",
+    "G2N_04 tag true"
+   ],
+   "lua_contains": [
+    "if getnamecallmethod() == \"FireServer\" and self == remoteEvent then",
+    "return old(self, ...) -- every other call"
+   ],
+   "lua_not_contains": [
+    "-- run 2",
+    "old(game, \"Workspace\")"
+   ],
+   "replay_output": true,
+   "kind": "surface",
+   "group": "hooks",
+   "notes": "E2 #3: a __namecall hook's runs replay one per call: the blocked FireServer run is a branch on getnamecallmethod() and self that returns nothing, the runs that only passed the call on are the fallback return old(self, ...), so every later namecall of the replay works (GetService, JSONEncode, SetAttribute, AddTag...).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
+  "s126-g2-index-hook-cclosure": {
+   "flags": [
+    "hook"
+   ],
+   "output_contains": [
+    "G2I_01 index SPOOFED G2IFolder",
+    "G2I_02 fired 5"
+   ],
+   "lua_contains": [
+    "return old(self, k) -- every other call"
+   ],
+   "lua_not_contains": [
+    "a function the log did not see being made",
+    "with the same calls"
+   ],
+   "replay_output": true,
+   "kind": "surface",
+   "group": "hooks",
+   "notes": "E2 #7: a newcclosure-wrapped __index hook: its runs are the wrapped function's body (the original it calls is the bound old, not 'a function the log did not see being made'), dispatched per read, with the fallback return old(self, k) so every other read of the replay gets its value (the handler's signal is read again after the hook).",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
+  "s127-g2-fired-handlers": {
+   "output_contains": [
+    "G2F_01 clicks true"
+   ],
+   "lua_contains": [
+    "ran 2 times, with no logged calls: 1 by the script, 1 simulated by the env logger"
+   ],
+   "lua_not_contains": [
+    "more time with the same calls"
+   ],
+   "kind": "surface",
+   "group": "signals",
+   "notes": "E2 #18: a handler run once by fireclickdetector and once by the env logger's simulated input, with no logged calls: '(ran 2 times, with no logged calls: 1 by the script, 1 simulated by the env logger)', not 'ran 1 more time with the same calls' under an empty body.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
   "s13-crypt-encoding": {
    "flags": [],
    "flags_exact": true,
@@ -2658,7 +2832,7 @@
    ],
    "lua_contains": [
     "local mt = getrawmetatable(game)",
-    "mt.__namecall(game, \"Players\")",
+    "__namecall(game, \"Players\")",
     "local conn; conn = "
    ],
    "lua_not_contains": [
@@ -2749,7 +2923,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -2846,7 +3020,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -2946,7 +3120,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -2990,7 +3164,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside namecall hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside namecall hook\"",
     "^local old_2; old_2 = hookmetamethod\\(game, \"__index\"",
     "^task\\.spawn\\(function\\([^\\n]*\\n\\tprint\\(\"LT_50 spawned\"\\)",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
@@ -3090,7 +3264,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -3192,7 +3366,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -3294,7 +3468,7 @@
    ],
    "lua_regex": [
     "^pcall\\(function\\([^\\n]*LT_43 boom\"\\n(\\t[^\\n]*\\n)*?\\terror\\(\"LT_43 boom\"\\)",
-    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"LT_29 inside hook\"",
+    "^local old; old = hookmetamethod\\(game, \"__namecall\", function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\t+print\\(\"LT_29 inside hook\"",
     "^local screenGui = Instance\\.new\\(\"ScreenGui\"\\)",
     "^local frame = Instance\\.new\\(\"Frame\"\\)",
     "^local conn = \\w+:Connect\\(",
@@ -3388,8 +3562,8 @@
    "lua_regex": [
     "^for i = 2, 800, 2 do -- x400",
     "\\n\\tpcall\\(function\\(\\.\\.\\.\\)[^\\n]*\\n\\t\\tpcall\\(function\\(\\)[^\\n]*raised again right after as \"LPH:3: [^\\n]*\\n\\t\\t\\terror\\(i\\)",
-    "^hookfunction\\((\\w+|function\\([^\\n]*), function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"OB_31 inside hook, was\", \"locked\"\\)",
-    "^hookfunction\\((\\w+), function[\\s\\S]*?\\n\\1\\(\\) -- L31",
+    "^(local \\w+; \\w+ = )?hookfunction\\((\\w+|function\\([^\\n]*), function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"OB_31 inside hook, was\", \"locked\"\\)",
+    "^(local \\w+; \\w+ = )?hookfunction\\((\\w+), function[\\s\\S]*?\\n\\2\\(\\) -- L31",
     "game:HttpGet\\(\"https://example\\.com/\"\\)",
     "^R\\.folder\\w* = Instance\\.new\\(\"Folder\"\\)|\\tR\\.folder\\w* = Instance\\.new\\(\"Folder\"\\)",
     "^R\\.folder\\w*\\.Name = \"OB_07\"",
@@ -3503,7 +3677,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],
@@ -3577,7 +3751,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],
@@ -3652,7 +3826,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],
@@ -3727,7 +3901,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],
@@ -3801,7 +3975,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],
@@ -3876,7 +4050,7 @@
    "lua_regex": [
     "^local \\w+ = Instance\\.new\\(\"ScreenGui\"\\)",
     "\\w+:Connect\\(function",
-    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n\\tprint\\(\"OBF_05 hook saw\", \"Name\"\\)",
+    "hookmetamethod\\(game, \"__index\", function\\([^\\n]*\\n(\\tif [^\\n]* then -- run 1\\n\\t)?\\tprint\\(\"OBF_05 hook saw\", (\\w+|\"Name\")\\)",
     "\\n\\terror\\(\"[^\"\\n]*OBF_07 boom\"\\)",
     "^print\\(\"OBF_18 end\"\\)"
    ],

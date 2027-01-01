@@ -853,6 +853,7 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
                         "pcall" | "xpcall" | "ypcall" => fold.push((f.clone(), 2)),
                         "rawget" | "rawset" | "rawequal" => fold.push((f.clone(), 1)),
                         "setmetatable" => fold.push((f.clone(), 6)),
+                        "getrawmetatable" => fold.push((f.clone(), 8)),
                         _ => {}
                     }
                     add(key, &f, run);
@@ -877,6 +878,8 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
     for (f, cls) in fold {
         if cls == 6 {
             unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_setmt_fn(state, -1))? };
+        } else if cls == 8 {
+            unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_rawmt_fn(state, -1))? };
         } else {
             unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_fold_fn(state, -1, cls))? };
         }
