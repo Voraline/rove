@@ -1110,8 +1110,11 @@ pub fn request_allocation_answering(
     if !private && invite.is_some() {
         return Err(SessionError::new("Unexpected private invite"));
     }
-    let mut payload =
-        json!({"placeId":target.place_id,"gameJoinAttemptId":attempt_id,"isTeleport":false});
+    // The 0.751 client's direct joins (sub_104CD61CC /v1/join-game,
+    // sub_104CD66B0 /v1/join-game-instance, sub_104CD8200
+    // /v1/join-private-game) never write `isTeleport`; only its teleport
+    // joins do. A real web launch sent {"placeId":…,"gameJoinAttemptId":…}.
+    let mut payload = json!({"placeId":target.place_id,"gameJoinAttemptId":attempt_id});
     let endpoint = if private {
         "/v1/join-private-game"
     } else {
@@ -1150,7 +1153,9 @@ pub fn request_allocation_answering(
 /// A teleport to a place (or one of its servers) that is not a reserved
 /// server, requested the way the real 0.751 client does (sub_104CD3E98 for
 /// /v1/join-game, sub_104CD501C for /v1/join-game-instance; both add the
-/// server's teleportToken through sub_104CD274C): `isTeleport` true. A
+/// server's teleportToken through sub_104CD274C): `isTeleport` true and
+/// `isImmersiveAdsTeleport` (the teleport's isTrustedTeleport option, false
+/// for a server-initiated teleport; the real client sent false). A
 /// non-root place that allows only teleports refuses the same join without
 /// it (status 12, "Cannot join this non-root place due to join restrictions").
 pub fn request_teleport_allocation(
@@ -1167,7 +1172,8 @@ pub fn request_teleport_allocation(
     if attempt_id.len() != 36 || !canonical_uuid(attempt_id) {
         return Err(SessionError::new("Invalid join attempt identifier"));
     }
-    let mut payload = json!({"placeId":place_id,"isTeleport":true,"gameJoinAttemptId":attempt_id});
+    let mut payload = json!({"placeId":place_id,"isTeleport":true,"isImmersiveAdsTeleport":false,
+        "gameJoinAttemptId":attempt_id});
     let endpoint = match instance {
         Some(job) if canonical_uuid(job) => {
             payload["gameId"] = json!(job);
@@ -2034,6 +2040,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_direct_join_sends_only_the_place_and_attempt_like_a_web_launch() {
+        // The real 0.751 web launch's /v1/join-game body (client log, 1 Jan 2027):
+        // {"placeId":…,"gameJoinAttemptId":…}; no isTeleport on any direct join.
+        let (mut session, mock) = mock_session(vec![
+            wire(200, None, false, &ready_body(12).to_string()),
+            wire(200, None, false, &ready_body(12).to_string()),
+        ]);
+        let attempt = "00000000-0000-4000-8000-000000000001";
+        request_allocation(&mut session, &target(12), None, attempt, 42).unwrap();
+        let mut instance = target(12);
+        instance.job_id = Some("00000000-0000-4000-8000-000000000002".into());
+        request_allocation(&mut session, &instance, None, attempt, 42).unwrap();
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests[0].2, "/v1/join-game");
+        assert_eq!(requests[1].2, "/v1/join-game-instance");
+        let bodies = mock.bodies.lock().unwrap();
+        let body = |i: usize| serde_json::from_slice::<Value>(bodies[i].as_ref().unwrap()).unwrap();
+        assert_eq!(body(0), json!({"placeId":12,"gameJoinAttemptId":attempt}));
+        assert_eq!(body(1), json!({"placeId":12,"gameJoinAttemptId":attempt,
+            "gameId":"00000000-0000-4000-8000-000000000002"}));
+    }
+
+    #[test]
     fn place_teleport_joins_with_is_teleport_and_the_named_server() {
         // A non-root place refuses this join without isTeleport (status 12).
         let job = "00000000-0000-4000-8000-000000000002";
@@ -2051,8 +2080,10 @@ pub(crate) mod tests {
         assert_eq!(requests[1].2, "/v1/join-game-instance");
         let bodies = mock.bodies.lock().unwrap();
         let body = |i: usize| serde_json::from_slice::<Value>(bodies[i].as_ref().unwrap()).unwrap();
-        assert_eq!(body(0), json!({"placeId":555,"isTeleport":true,"gameJoinAttemptId":attempt,"teleportToken":"t.o.k"}));
-        assert_eq!(body(1), json!({"placeId":555,"isTeleport":true,"gameJoinAttemptId":attempt,"gameId":job}));
+        assert_eq!(body(0), json!({"placeId":555,"isTeleport":true,"isImmersiveAdsTeleport":false,
+            "gameJoinAttemptId":attempt,"teleportToken":"t.o.k"}));
+        assert_eq!(body(1), json!({"placeId":555,"isTeleport":true,"isImmersiveAdsTeleport":false,
+            "gameJoinAttemptId":attempt,"gameId":job}));
         drop((requests, bodies));
         let (mut session, mock) = mock_session(vec![]);
         assert!(request_teleport_allocation(&mut session, 555, Some("job"), None, attempt, 42).is_err());
