@@ -629,7 +629,7 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         })
         .collect();
     for tid in &tids {
-        let list = a.thread_events[tid].clone();
+        let list = pcall_before_its_run(events, &a.thread_events[tid]);
         // Func -> when it was last handed to a call (the order of handovers).
         let mut offered: HashMap<Vid, usize> = HashMap::new();
         // Wrapper target -> the wrapper closure that ran it; wrapper -> the
@@ -1667,6 +1667,39 @@ fn chunk_made(log: &EnvLog) -> HashSet<usize> {
                 }
             }
         }
+    }
+    out
+}
+
+/// A pcall'd function that yields: the worker logs the pcall when it first
+/// yields, after what its function did up to there (E2 #16). The pcall is
+/// put back before that stretch (the events right before it that ran inside
+/// its function, `within`), so the stretch is the pcall's run, not
+/// statements outside it. A stretch that follows an earlier pcall of the
+/// same function is that pcall's run and stays.
+fn pcall_before_its_run(events: &[Event], list: &[usize]) -> Vec<usize> {
+    let pcalled = |i: usize| -> Option<Vid> {
+        match &events[i].kind {
+            EventKind::Call { callee, args, .. } if canonical_name(callee).is_some_and(|n| matches!(n, "pcall" | "ypcall" | "xpcall")) => args.first().and_then(func_vid),
+            _ => None,
+        }
+    };
+    let mut out: Vec<usize> = list.to_vec();
+    let mut p = 0;
+    while p < out.len() {
+        if let Some(w) = pcalled(out[p]) {
+            let inside = |i: usize| events[i].caller.within == Some(w) || events[i].caller.closure == Some(w);
+            let mut s = p;
+            while s > 0 && inside(out[s - 1]) && pcalled(out[s - 1]) != Some(w) {
+                s -= 1;
+            }
+            let owned_by_earlier = s > 0 && pcalled(out[s - 1]) == Some(w);
+            if s < p && !owned_by_earlier && !inside(out[p]) {
+                let e = out.remove(p);
+                out.insert(s, e);
+            }
+        }
+        p += 1;
     }
     out
 }

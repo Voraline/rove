@@ -169,3 +169,28 @@ fn a_built_chunks_calls_stay_live() {
     assert!(t.contains("or function() end"), "{t}");
 }
 
+/// E2 #16: a pcall'd function that yields is logged after what it did
+/// before its first yield; that part is inside the pcall, not before it.
+#[test]
+fn a_yielding_pcalls_first_part_is_inside_it() {
+    let mut b = B::new("hoist.lua");
+    let f = func(2, None, 1, &[]);
+    let inside = |b: &mut B, line: i32, kind: EventKind| {
+        let e = b.ev(1, line, kind);
+        e.caller.closure = Some(2);
+        e.caller.within = Some(2);
+    };
+    inside(&mut b, 2, call(builtin("print"), None, vec![s("QA_01 inside pcall first")], None));
+    b.ev(1, 1, call(builtin("pcall"), None, vec![f], Some(vec![Value::Bool { v: false }, s("x")])));
+    inside(&mut b, 7, call(builtin("task.wait"), None, vec![], Some(vec![])));
+    inside(&mut b, 8, call(builtin("print"), None, vec![s("QA_03 inside pcall last")], None));
+    b.ev(1, 11, call(builtin("print"), None, vec![s("QA_05 after"), Value::Bool { v: false }], None));
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    let p = t.find("pcall(function()").expect(t);
+    let first = t.find("QA_01 inside pcall first").expect(t);
+    let last = t.find("QA_03 inside pcall last").expect(t);
+    assert!(p < first && first < last, "{t}");
+    assert!(t.lines().any(|l| l.starts_with("\tprint(\"QA_01 inside pcall first\")")), "{t}");
+}
+
