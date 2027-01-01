@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 /// Whether this build answers `voice.*` requests (reported by `live.status`).
 pub const CAPABLE: bool = true;
 
-const VERBS: &[&str] = &["status", "play", "ptt_start", "ptt_stop", "stop", "clip_drop", "scripts", "gain", "ack_ban", "leave"];
+const VERBS: &[&str] = &["status", "play", "ptt_start", "ptt_stop", "stop", "clip_drop", "scripts", "gain", "eq", "ack_ban", "leave"];
 
 #[derive(Default)]
 pub struct State;

@@ -39,6 +39,7 @@ mod decompiler;
 pub mod executor_identity;
 pub mod session_control;
 pub mod voice_audio;
+pub mod voice_eq;
 pub mod voice_ops;
 pub mod voice_signal;
 #[cfg(feature = "voice-listen-core")]

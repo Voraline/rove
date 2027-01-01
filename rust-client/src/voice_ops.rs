@@ -78,14 +78,8 @@ pub fn set_boost_db(db: f64) -> f32 {
     db
 }
 
-pub fn boost(samples: &mut [i16]) {
-    let db = f32::from_bits(BOOST_DB.load(Ordering::Acquire));
-    if db > 0.0 {
-        let gain = 10f32.powf(db / 20.0);
-        for s in samples {
-            *s = (*s as f32 * gain).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        }
-    }
+pub fn boost_db() -> f64 {
+    f32::from_bits(BOOST_DB.load(Ordering::Acquire)) as f64
 }
 
 pub fn handles(op: &str) -> bool {
@@ -189,8 +183,7 @@ fn store_clip_unchecked(request: &Value) -> Result<Value, String> {
     if bytes.len() > MAX_LINE_PCM_BYTES || bytes.len() % 2 != 0 {
         return Err("bad_request: pcm must be whole 16-bit samples, at most 192,000 bytes".into());
     }
-    let mut pcm: Vec<i16> = bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-    voice_dsp::clamp(&mut pcm);
+    let pcm: Vec<i16> = bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
     let playing = TALK.playing.lock().map(|p| p.clone()).unwrap_or(None);
     let mut store = CLIPS.lock().map_err(|_| "voice_unavailable: clip store unavailable")?;
     let now = now_ms();

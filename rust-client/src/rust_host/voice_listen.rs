@@ -55,7 +55,7 @@ pub(crate) fn request(_: &Lua, _: &WorldRef, verb: &str, _: &Json) -> Result<Jso
         "status" => off_status(),
         "stop" => json!({"stopped": false}),
         "events" => json!([]),
-        "clip_drop" | "scripts" | "gain" => json!({}),
+        "clip_drop" | "scripts" | "gain" | "eq" => json!({}),
         _ => return Err(UNAVAILABLE.into()),
     };
     Ok(json!({"ok": true, "values": [], "data": data}))
@@ -1216,7 +1216,7 @@ mod imp {
                 "status" => off_status(),
                 "stop" => json!({"stopped": false}),
                 "events" => json!([]),
-                "clip_drop" | "scripts" | "gain" => json!({}),
+                "clip_drop" | "scripts" | "gain" | "eq" => json!({}),
                 _ => return Err(UNAVAILABLE.into()),
             }
         } else {
@@ -1228,7 +1228,7 @@ mod imp {
     }
 
     fn request_inner(lua: &Lua, ctx: &WorldRef, st: &mut State, verb: &str, args: &Json) -> Result<Json, String> {
-        if st.user == 0 && !matches!(verb, "status" | "stop" | "events" | "clip_drop" | "scripts" | "gain") {
+        if st.user == 0 && !matches!(verb, "status" | "stop" | "events" | "clip_drop" | "scripts" | "gain" | "eq") {
             return Err("voice_not_connected: The game hasn't loaded a local player yet".into());
         }
         Ok(match verb {
@@ -1286,6 +1286,12 @@ mod imp {
                     voice_ops::clip_drop(c);
                 }
                 status_event(st);
+                json!({})
+            }
+            "eq" => {
+                let bands: Vec<f64> = args.get("bands").and_then(Json::as_array).map(|a| a.iter().filter_map(Json::as_f64).map(|g| g.clamp(-12.0, 12.0)).collect()).unwrap_or_default();
+                let bands: [f64; crate::voice_eq::BANDS] = bands.try_into().map_err(|_| "bad_request: eq needs 31 bands")?;
+                crate::voice_eq::EQ.lock().unwrap_or_else(|e| e.into_inner()).set(&bands);
                 json!({})
             }
             "gain" => {

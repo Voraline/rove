@@ -3,6 +3,7 @@ import { call, errorText } from "../lib/ipc";
 import { live, useStore } from "../lib/store";
 
 const CHUNK = 96000;
+const BANDS = ["20", "25", "31", "40", "50", "63", "80", "100", "125", "160", "200", "250", "315", "400", "500", "630", "800", "1k", "1.25k", "1.6k", "2k", "2.5k", "3.15k", "4k", "5k", "6.3k", "8k", "10k", "12.5k", "16k", "20k"];
 
 const hex = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -34,6 +35,7 @@ export function Voice() {
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [boost, setBoost] = useState(0);
+  const [bands, setBands] = useState<number[]>(() => BANDS.map(() => 0));
   const ids = targets.filter((id) => instances.some((i) => i.id === id && live(i)));
   const off = !ids.length;
 
@@ -48,6 +50,11 @@ export function Voice() {
     }
   };
 
+  const equalize = (next: number[]) => {
+    setBands(next);
+    if (!off) void run(() => action("eq", { bands: next }));
+  };
+
   const play = () =>
     run(async () => {
       if (!file) return;
@@ -60,6 +67,7 @@ export function Voice() {
           await send({ op: "voice_clip", id: "voice-clip", clip, seq, last: (seq + 1) * CHUNK >= pcm.length, pcm: base64(part) });
         }
         await action("gain", { db: boost });
+        await action("eq", { bands });
         await action("play", { clip, talk_id: `t_${hex()}` });
       } finally {
         setBusy(false);
@@ -82,6 +90,18 @@ export function Voice() {
           setBoost(db);
           if (!off) void run(() => action("gain", { db }));
         }} />
+      </div>
+      <div style={{ display: "flex", gap: 4, overflowX: "auto", padding: "8px 0" }}>
+        {BANDS.map((name, i) => (
+          <label key={name} style={{ display: "flex", flexDirection: "column", alignItems: "center", minWidth: 34, fontSize: 11 }}>
+            <span>{bands[i] > 0 ? `+${bands[i]}` : bands[i]}</span>
+            <input type="range" min={-12} max={12} step={1} value={bands[i]} aria-label={`${name} Hz`} style={{ writingMode: "vertical-lr", direction: "rtl", height: 160 }} onChange={(e) => equalize(bands.map((v, j) => (j === i ? Number(e.target.value) : v)))} />
+            <span>{name}</span>
+          </label>
+        ))}
+      </div>
+      <div className="row">
+        <button className="btn" onClick={() => equalize(BANDS.map(() => 0))}>reset eq</button>
       </div>
       <div className="row">
         <button className="btn" disabled={off} onClick={() => run(() => action("status"))}>status</button>
