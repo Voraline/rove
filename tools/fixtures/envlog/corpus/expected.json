@@ -2180,6 +2180,31 @@
     "^-- algorithm: (?!unknown)"
    ]
   },
+  "s124-g2-rawmt-write": {
+   "flags": [
+    "metatable"
+   ],
+   "output_contains": [
+    "G2M_01 rawmt SPY orig:other",
+    "G2M_02 true"
+   ],
+   "lua_regex": [
+    "^\\w+\\.__index = handler -- L7",
+    "^local __namecall = \\w+\\.__namecall -- L10",
+    "^\\w+\\.__namecall = wrapped -- L12",
+    "^\\t__namecall\\(game, \\\"Workspace\\\"\\)"
+   ],
+   "lua_not_contains": [
+    "a function the log did not see being made",
+    "({__index"
+   ],
+   "kind": "surface",
+   "group": "metatable",
+   "notes": "E2 #12: getrawmetatable(t) + setreadonly + mt.__index = f: the write is an event on the metatable's binding (tbl.__index = handler), and so are mt.__namecall = newcclosure(...) on game's metatable and the read that saved the old __namecall (local __namecall = gmt.__namecall), so the hook body calls it by that name.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
   "s13-crypt-encoding": {
    "flags": [],
    "flags_exact": true,

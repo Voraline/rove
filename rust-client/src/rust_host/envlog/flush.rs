@@ -154,6 +154,10 @@ pub(crate) struct FlushState {
     /// The originals hookfunction returned (by address): a call through one
     /// is the saved original (`oldprint(...)`), not the hooked function.
     hook_originals: HashSet<usize>,
+    /// Metatables getrawmetatable handed the script (by address): a read or
+    /// write on one is written on its binding (`mt.__namecall = f`), never
+    /// as a literal of what it held when the log was written.
+    rawmts: HashSet<usize>,
     /// Its __index / __newindex hook replacements (hookmetamethod on an
     /// Instance): a logged instance read / write runs them.
     index_hook: Option<Vid>,
@@ -491,7 +495,13 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             raw::REC_GETKEY if n >= 2 => {
                 let et = conv.env_table(run, ptr_of(&values[v0]));
                 let env = g_alias(run, r.tid, ptr_of(&values[v0]), et);
-                let target = if env.is_some() { Value::Nil } else { val(&mut conv, run, v0) };
+                let target = if env.is_some() {
+                    Value::Nil
+                } else if run.flush.rawmts.contains(&ptr_of(&values[v0])) {
+                    Value::Ref { vid: vid_of(lua, run, ptr_of(&values[v0])) }
+                } else {
+                    val(&mut conv, run, v0)
+                };
                 let key = val(&mut conv, run, v0 + 1);
                 // `proxy.Key` that runs the script's __index: what the
                 // metamethod does until the read returns is its body.
@@ -525,7 +535,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 let kind = match env {
                     Some(table) => EventKind::EnvWrite { table, key, value },
                     None => {
-                        let target = val(&mut conv, run, v0);
+                        let target = if run.flush.rawmts.contains(&ptr_of(&values[v0])) { Value::Ref { vid: vid_of(lua, run, ptr_of(&values[v0])) } } else { val(&mut conv, run, v0) };
                         let key = key_text(&key);
                         // Callback members (OnInvoke = fn) are connections (§4.2).
                         let callback = matches!(key.as_str(), "OnInvoke" | "OnClientInvoke" | "OnServerInvoke")
@@ -1455,6 +1465,11 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
             // script function shares one prototype.
             if ok && matches!(super::canonical(&call_name), "hookfunction" | "hookmetamethod") {
                 hook_copy_alias(conv.lua, run, &call_name, &raw_args, &args);
+            }
+            if super::canonical(&call_name) == "getrawmetatable" && ok && run.flush.rawmts.len() < 64 {
+                if let Some(t @ LValue::Table(_)) = results.first() {
+                    run.flush.rawmts.insert(ptr_of(t));
+                }
             }
             // hookfunction(f, hook) returns the original: it keeps f's name
             // (task.spawn, not the legacy `spawn` its C name reads as).

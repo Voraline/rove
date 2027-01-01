@@ -95,6 +95,7 @@ enum RoveFnClass : uint8_t
     FN_FOLD_PCALL = 5, // pcall / xpcall: folded past the budget when they run a script function
     FN_LIGHT = 6,      // bit32.*, string.*, buffer.*, ...: the data trace (vm_envlog_tap.h)
     FN_SETMT = 7,      // setmetatable: a metatable with a script __index / __newindex is noted (mm_add)
+    FN_RAWMT = 8,      // getrawmetatable: the metatable it hands out is write-watched (rawmt)
 };
 
 struct RoveFnEnt
@@ -241,6 +242,10 @@ struct RoveEnvlog
     lua_State* cur_L = nullptr;
     LuaTable* watched[16];
     int nwatched;
+    // Metatables getrawmetatable handed the script: a write to one
+    // (`mt.__index = f` after setreadonly(mt, false)) is an event (aux 1).
+    LuaTable* rawmt[8];
+    int nrawmt;
     LuaTable* quiet_mt[64]; // datatype metatables: their userdata are not tracked
     int nquiet_mt;
     // Metatables the script set (setmetatable) whose __index / __newindex is
@@ -1005,9 +1010,33 @@ static void rec_getimport(RoveEnvlog* E, lua_State* L, RoveThread* t, const Inst
     push_pending(E, L, t, REC_GETIMPORT, pc + 2, base + LUAU_INSN_A(insn), 1, r->token, at, pc);
 }
 
+static inline bool is_rawmt(RoveEnvlog* E, const TValue* o)
+{
+    if (!E->nrawmt || !ttistable(o))
+        return false;
+    LuaTable* h = hvalue(o);
+    for (int i = 0; i < E->nrawmt; i++)
+        if (E->rawmt[i] == h)
+            return true;
+    return false;
+}
+
+// getrawmetatable(o) is about to run: o's metatable becomes write-watched.
+static void rawmt_note(RoveEnvlog* E, const TValue* o)
+{
+    LuaTable* mt = ttistable(o) ? hvalue(o)->metatable : ttisuserdata(o) ? uvalue(o)->metatable : nullptr;
+    if (!mt || E->nrawmt >= 8)
+        return;
+    for (int i = 0; i < E->nrawmt; i++)
+        if (E->rawmt[i] == mt)
+            return;
+    E->rawmt[E->nrawmt++] = mt;
+    E->taint.push_back(obj2gco(mt));
+}
+
 static void rec_getkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, StkId target, const TValue* key, StkId ra, int width)
 {
-    bool watched = is_watched(E, target);
+    bool watched = is_watched(E, target) || is_rawmt(E, target);
     bool mm = false;
     bool keep = false;
     if (!watched && !is_tracked_ud(E, target) && !(mm = mm_access(E, L, target, key, TM_INDEX, &keep)))
@@ -1028,7 +1057,7 @@ static void rec_getkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruc
 
 static void rec_setkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, StkId target, const TValue* key, StkId value)
 {
-    bool watched = is_watched(E, target);
+    bool watched = is_watched(E, target) || is_rawmt(E, target);
     bool mm = false;
     if (!watched && !is_tracked_ud(E, target) && !(mm = mm_access(E, L, target, key, TM_NEWINDEX)))
         return;
@@ -1250,6 +1279,8 @@ static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instructi
                 {
                     if (e->cls == FN_SETMT && (nparams >= 2 || (nparams < 0 && ra + 2 < L->top)))
                         mm_note(E, L, ra + 2);
+                    if (e->cls == FN_RAWMT && (nparams >= 1 || (nparams < 0 && ra + 1 < L->top)))
+                        rawmt_note(E, ra + 1);
                     if (e->cls == FN_QUIET)
                     {
                         fn_count(&E->fns, e);
@@ -1597,7 +1628,7 @@ static inline Proto* cl_proto(lua_State* L)
 static inline bool plain_target(RoveEnvlog* E, const TValue* o)
 {
     if (ttistable(o))
-        return !is_watched(E, o) && !(E->nmm && mm_has(E, hvalue(o)->metatable));
+        return !is_watched(E, o) && !is_rawmt(E, o) && !(E->nmm && mm_has(E, hvalue(o)->metatable));
     if (ttisuserdata(o))
         return !is_tracked_ud(E, o);
     return true;
@@ -1722,6 +1753,7 @@ extern "C" int rove_envlog_begin(lua_State* L)
     RoveEnvlog* E = new RoveEnvlog();
     E->active = true;
     E->nwatched = 0;
+    E->nrawmt = 0;
     E->nquiet_mt = 0;
     memset(E->mm, 0, sizeof(E->mm));
     E->nmm = 0;
@@ -1894,6 +1926,20 @@ extern "C" void rove_envlog_setmt_fn(lua_State* L, int idx)
         return;
     RoveFnEnt* e = fn_get(&E->fns, clvalue(o), FN_SETMT);
     if (e->cls != FN_SETMT)
+        return;
+    E->taint.push_back(gcvalue(o));
+}
+
+// getrawmetatable (the C function): the metatables it hands out are
+// write-watched (rawmt_note).
+extern "C" void rove_envlog_rawmt_fn(lua_State* L, int idx)
+{
+    RoveEnvlog* E = envlog_of(L);
+    const TValue* o = luaA_toobject(L, idx);
+    if (!E || !o || !ttisfunction(o) || !clvalue(o)->isC)
+        return;
+    RoveFnEnt* e = fn_get(&E->fns, clvalue(o), FN_RAWMT);
+    if (e->cls != FN_RAWMT)
         return;
     E->taint.push_back(gcvalue(o));
 }

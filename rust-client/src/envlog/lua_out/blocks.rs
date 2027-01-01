@@ -1917,7 +1917,15 @@ impl<'a> Renderer<'a> {
                 }
             }
             EventKind::NewIndex { target, key, value, old } => {
-                let t = self.val(target, seq);
+                let mut t = self.val(target, seq);
+                // A write to a table the .lua bound (`mt.__index = f` on what
+                // getrawmetatable returned): its name, never a literal of
+                // what it held after the write.
+                if let Value::Table { vid, .. } = target {
+                    if let (Mode::Print, Some(n)) = (self.mode, self.lookup(&[VKey::Vid(*vid)])) {
+                        t = Expr::p(n);
+                    }
+                }
                 let v = self.val(value, seq);
                 let mut extra = Vec::new();
                 if let Some(o) = old {

@@ -568,6 +568,11 @@ e("s123-g2-class-inherit", "surface", "metatable",
   "E2 #24: class inheritance (Dog.new re-metatables an Animal): the class table with a method body renders (its body marker goes with the table's binding), no 'could not render', the method's print kept.",
   output_contains=["G2C_01 rex says woof", "G2C_02 fetch rex ball", "G2C_03 fetched ball! true"],
   lua_contains=['print("G2C_02 fetch", "rex", "ball")', 'print("G2C_01", "rex", "says", "woof")'], lua_not_contains=["could not render"])
+e("s124-g2-rawmt-write", "surface", "metatable",
+  "E2 #12: getrawmetatable(t) + setreadonly + mt.__index = f: the write is an event on the metatable's binding (tbl.__index = handler), and so are mt.__namecall = newcclosure(...) on game's metatable and the read that saved the old __namecall (local __namecall = gmt.__namecall), so the hook body calls it by that name.",
+  flags=["metatable"], output_contains=["G2M_01 rawmt SPY orig:other", "G2M_02 true"],
+  lua_regex=[r"^\w+\.__index = handler -- L7", r"^local __namecall = \w+\.__namecall -- L10", r"^\w+\.__namecall = wrapped -- L12", r"^\t__namecall\(game, \"Workspace\"\)"],
+  lua_not_contains=["a function the log did not see being made", "({__index"])
 S["r03-cookie-stealer"]["lua_contains"] = list(S["r03-cookie-stealer"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your cookie (base64) to webhook.site."]
 S["r02-webhook-logger"]["lua_contains"] = list(S["r02-webhook-logger"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your hardware id, your name"]
 
