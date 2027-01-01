@@ -178,7 +178,7 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
         let shown: Vec<String> = half.iter().take(6).map(|(n, _, o)| format!("{n} (at {} ops)", thousands(*o))).collect();
         let more = if half.len() > 6 { format!(" and {} more", half.len() - 6) } else { String::new() };
         parts.push(format!(
-            "not rebuilt in full, a call's records took too much of the trace's memory ({} MB){deep}: {}{more}; what ran after it was traced on its own",
+            "not rebuilt in full, a call was stopped because the trace's records (its own and those of calls that ran beside it) grew by a quarter of the trace's free memory ({} MB in all) while it was open{deep}: {}{more}; what ran after it was traced on its own",
             run_words * 8 >> 20,
             shown.join(", ")
         ));

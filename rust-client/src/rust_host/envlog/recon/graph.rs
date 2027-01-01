@@ -186,8 +186,10 @@ pub struct Graph {
     pub strs: HashMap<u32, (Vec<u8>, usize)>,
     pub protos: HashMap<u32, ProtoDesc>,
     pub fns: HashMap<u32, FnDesc>,
-    /// Table id -> its contents when the trace first used it (None: too big).
-    pub snaps: HashMap<u32, Option<Vec<(Val, Val)>>>,
+    /// Table id -> its snapshots in order: (the node count when it was taken, its contents;
+    /// None: too big). The engine takes one when the trace first uses a table, and again
+    /// after code it did not trace wrote it (or a call taken back out of the trace did).
+    pub snaps: HashMap<u32, Vec<(NodeId, Option<Vec<(Val, Val)>>)>>,
     /// Builtin / C function names by name id.
     pub names: Vec<String>,
     name_ids: HashMap<String, u32>,
@@ -206,7 +208,7 @@ pub struct Graph {
     pub cut: bool,
     pub ops: u64,
     /// Regions the engine stopped alone (RCUT): (root frame, or NONE when its records were
-    /// rolled back out of the stream; root proto id; why: 1 its op budget, 2 plumbing, 3 the run's memory full, 4 half the run's memory in its records; ops it
+    /// rolled back out of the stream; root proto id; why: 1 its op budget, 2 plumbing, 3 the run's memory full, 4 the stream grew by a quarter of what was free while it was open; ops it
     /// had traced). Their open frames were unwound.
     pub rcuts: Vec<(u32, u32, u8, u64)>,
     // replay state
@@ -566,8 +568,9 @@ impl Graph {
                     let ptr = r.next();
                     let _mt = r.next();
                     let tid = self.obj(ptr);
+                    let pos = self.nodes.len() as NodeId;
                     if n == u32::MAX {
-                        self.snaps.insert(tid, None);
+                        self.snaps.entry(tid).or_default().push((pos, None));
                     } else {
                         let mut v = Vec::with_capacity(n as usize);
                         for _ in 0..n {
@@ -575,7 +578,7 @@ impl Graph {
                             let x = self.val(&mut r);
                             v.push((k, x));
                         }
-                        self.snaps.entry(tid).or_insert(Some(v));
+                        self.snaps.entry(tid).or_default().push((pos, Some(v)));
                     }
                 }
                 7 => {
@@ -1129,7 +1132,7 @@ impl Graph {
                 if t.tt == T_TABLE {
                     let tid = t.bits as u32;
                     self.tshadow.retain(|(k, _), _| *k != tid);
-                    self.snaps.insert(tid, Some(Vec::new()));
+                    self.snaps.insert(tid, vec![(self.nodes.len() as NodeId, Some(Vec::new()))]);
                 }
                 let n = self.add(K::TNew, 0, f, pc, &[], t.bits as u32, 0, t);
                 self.wr_reg(f, a, n);
@@ -1359,7 +1362,7 @@ impl Graph {
                 if let Some(nid) = self.strs.iter().find(|(_, (b, _))| b.as_slice() == b"n").map(|(k, _)| *k) {
                     self.tshadow.insert((tid, Val { tt: T_STR, bits: nid as u64 }), nl);
                 }
-                self.snaps.insert(tid, Some(Vec::new()));
+                self.snaps.insert(tid, vec![(self.nodes.len() as NodeId, Some(Vec::new()))]);
                 n
             } else {
                 self.add(K::Res, 0, f, pc, &[cnode, s], i as u32, 0, *x)

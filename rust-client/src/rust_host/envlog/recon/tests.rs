@@ -258,7 +258,36 @@ fn interleaved_calls_do_not_fill_the_trace() {
     let n = c.recon_note.as_deref().unwrap_or("");
     let a = c.recon.iter().find(|a| a.name == "encrypt").unwrap_or_else(|| panic!("encrypt rebuilt: {n}"));
     assert_eq!(a.status, "verified", "{r}");
-    assert!(n.contains("a call's records took too much of the trace's memory (7 MB)"), "{n}");
+    assert!(n.contains("grew by a quarter of the trace's free memory (7 MB in all)"), "{n}");
     assert!(n.contains("the script's main chunk"), "{n}");
     assert!(!n.contains("the run's trace budget"), "{n}");
+}
+
+/// envbudget review: a table the cipher reads, rewritten by calls the trace no longer records (a
+/// setup function past its first 16 calls, after the main chunk's own trace stopped), is
+/// snapshotted again: the rebuilt cipher holds its contents as the cipher found them (the first
+/// snapshot would have given the 16th setup call's table, and no replay would match).
+#[test]
+fn untraced_writes_are_snapshotted_again() {
+    let src = r#"
+local T = {}
+for i = 1, 256 do T[i] = i end
+local function fill(k) for i = 1, 256 do T[i] = (i * k + 7) % 256 end end
+local function enc(data)
+	local out = {}
+	for i = 1, #data do out[i] = string.char(bit32.bxor(string.byte(data, i), T[(i - 1) % 256 + 1])) end
+	return table.concat(out)
+end
+enc("warm")
+local z = 0
+for i = 1, 400000 do z = (z + i) % 77 end
+for r = 1, 40 do fill(r) table.insert(T, 1, r) table.remove(T, 1) end
+for r = 1, 3 do enc("hello world secret message " .. r) end
+"#;
+    let (log, _) = run(src, json!({}));
+    let r = recon_text(&log);
+    let c = log.crypto.as_ref().expect("crypto");
+    let a = c.recon.iter().find(|a| a.name == "enc").expect("enc rebuilt");
+    assert_eq!(a.status, "verified", "{r}");
+    assert!(r.contains("local T = {47, 87, 127"), "{r}");
 }

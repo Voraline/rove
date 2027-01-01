@@ -47,8 +47,9 @@
 // region's records after its start, is rolled back: its records leave the stream
 // (what it interned, described or snapshotted is forgotten again; the moves and
 // frees that happened meanwhile are kept), so a cut costs the run's budgets
-// nothing. A region that cannot be taken back stops alone once its records pass a
-// quarter of what was free at its start (4).
+// nothing. A region that cannot be taken back stops alone once the stream has grown,
+// since it started, by a quarter of what was free then (4; the growth counts other
+// regions' records too: a long-open region is stopped before those fill the run).
 // The run-wide budgets (traced ops, words) still stop everything (CUT):
 // they bound the memory; a region that would overflow them is cut (rolled back)
 // instead while it can be, and the run stops only when nearly full. A function
@@ -163,7 +164,14 @@ struct RoveRecon
     size_t u_strbytes = 0;
     uint64_t u_snapn = 0;
     std::vector<uint64_t> replay;
+    // Tables snapshotted before the mark that the marked region may have written (a
+    // rollback takes those writes out: they are snapshotted again when next read);
+    // past the cap, a rollback forgets every snapshot.
+    std::vector<const void*> u_written;
+    bool u_written_all = false;
 };
+
+static const size_t U_WRITTEN_CAP = 1 << 16;
 
 // The last n words are not the marked region's (a move, a free, another region's
 // end): a rollback of it keeps them.
@@ -521,6 +529,8 @@ static bool recon_new_region(RoveRecon* R, Closure* cl, Proto* p, uint32_t* rg)
     R->u_strbytes = 0;
     R->u_snapn = 0;
     R->replay.clear();
+    R->u_written.clear();
+    R->u_written_all = false;
     return true;
 }
 
@@ -534,6 +544,11 @@ static void recon_rollback(RoveRecon* R, ReconRegion& G)
         R->objs.erase(o);
     for (const void* o : R->u_snapped)
         R->snapped.erase(o);
+    if (R->u_written_all)
+        R->snapped.clear();
+    else
+        for (const void* o : R->u_written)
+            R->snapped.erase(o);
     R->str_used -= std::min(R->str_used, R->u_strbytes);
     R->snap_used -= std::min(R->snap_used, R->u_snapn);
     R->w.insert(R->w.end(), R->replay.begin(), R->replay.end());
@@ -544,6 +559,8 @@ static void recon_rollback(RoveRecon* R, ReconRegion& G)
     R->u_objs.clear();
     R->u_snapped.clear();
     R->replay.clear();
+    R->u_written.clear();
+    R->u_written_all = false;
 }
 
 // Region `rg` stops (its budget, or plumbing): the frames of it on this thread
@@ -581,6 +598,61 @@ static void recon_cut_region(RoveRecon* R, lua_State* L, ReconThread* T, uint32_
     R->w.push_back(G.proto);
     if (!rolled && R->mark_ok)
         R->replay.insert(R->replay.end(), R->w.begin() + at, R->w.end());
+}
+
+// The tables an op may write: a store's table, SETLIST's, a C function's table
+// arguments (table.insert, rawset, table.sort ...), a builtin's first argument.
+template<typename Fn>
+static inline void recon_each_written(lua_State* L, Proto* p, uint32_t ipc, Instruction insn, StkId base, Fn fn)
+{
+    uint8_t op = uint8_t(LUAU_INSN_OP(insn));
+    int A = LUAU_INSN_A(insn), B = LUAU_INSN_B(insn), C = LUAU_INSN_C(insn);
+    switch (op)
+    {
+    case LOP_SETTABLE:
+    case LOP_SETTABLEKS:
+    case LOP_SETTABLEN:
+        if (ttistable(base + B))
+            fn(hvalue(base + B));
+        break;
+    case LOP_SETLIST:
+        if (ttistable(base + A))
+            fn(hvalue(base + A));
+        break;
+    case LOP_CALL:
+    {
+        StkId fa = base + A;
+        if (!ttisfunction(fa) || !clvalue(fa)->isC)
+            break;
+        int nargs = B == 0 ? int(L->top - fa - 1) : B - 1;
+        if (nargs < 0 || nargs > 250)
+            nargs = 0;
+        for (int i = 1; i <= nargs; i++)
+            if (ttistable(fa + i))
+                fn(hvalue(fa + i));
+        break;
+    }
+    case LOP_FASTCALL:
+    {
+        uint32_t callpc = ipc + 1 + uint32_t(C);
+        if (callpc < uint32_t(p->sizecode) && LUAU_INSN_OP(p->code[callpc]) == LOP_CALL)
+        {
+            StkId a1 = base + LUAU_INSN_A(p->code[callpc]) + 1;
+            if (a1 < L->top && ttistable(a1))
+                fn(hvalue(a1));
+        }
+        break;
+    }
+    case LOP_FASTCALL1:
+    case LOP_FASTCALL2:
+    case LOP_FASTCALL2K:
+    case LOP_FASTCALL3:
+        if (ttistable(base + B))
+            fn(hvalue(base + B));
+        break;
+    default:
+        break;
+    }
 }
 
 static inline bool recon_arith_builtin(int bf)
@@ -732,6 +804,10 @@ frame_known:
         // closes still move (a traced closure may have written them). Its other ops
         // dispatch past this hook from now on (lvmexecute.cpp kHookRecon).
         ci->flags |= ROVE_CALLINFO_NORECON;
+        // A table it writes is snapshotted again when traced code next reads it (the
+        // first snapshot no longer holds).
+        if (!R->snapped.empty())
+            recon_each_written(L, p, ipc, insn, L->base, [R](LuaTable* h) { R->snapped.erase(h); });
         if (op == LOP_PREPVARARGS)
             F.pend = RP_REBASE;
         else if (op == LOP_CLOSEUPVALS)
@@ -767,7 +843,8 @@ frame_known:
         }
         int why = G.ops > R->region_ops ? 1 : (G.ops == PLUMB_OPS && G.arith * 1024 < PLUMB_OPS) ? 2 : 0;
         // A region that can no longer be taken back (other records follow its own) stops alone
-        // once its records pass a quarter of what was free when it started (4; its records stay).
+        // once the stream has grown by a quarter of what was free when it started (4; its
+        // records stay; the growth includes what other regions recorded meanwhile).
         // Deep's per-call op budget (8x) outgrew its record memory (4x): LuaAuth's main chunk,
         // its decompressor and a callback, each too interleaved to be taken back, filled all of
         // it and stopped the run for what came after. (The newest region is taken back when the
@@ -791,6 +868,8 @@ frame_known:
         {
             recon_cut_region(R, L, T, F.region, why);
             // this op is not recorded; the rest of the frame is followed untraced
+            if (!R->snapped.empty())
+                recon_each_written(L, p, ipc, insn, L->base, [R](LuaTable* h) { R->snapped.erase(h); });
             if (op == LOP_RETURN)
             {
                 recon_close_uv(R, L, L->base);
@@ -805,6 +884,16 @@ frame_known:
     uint32_t aux = (ipc + 1 < uint32_t(p->sizecode)) ? pc[1] : 0;
     StkId base = L->base;
     int A = LUAU_INSN_A(insn), B = LUAU_INSN_B(insn), C = LUAU_INSN_C(insn);
+    if (R->mark_ok && !R->u_written_all)
+        recon_each_written(L, p, ipc, insn, base, [R](LuaTable* h) {
+            if (R->snapped.count(h))
+            {
+                if (R->u_written.size() >= U_WRITTEN_CAP)
+                    R->u_written_all = true;
+                else
+                    R->u_written.push_back(h);
+            }
+        });
     R->sc.clear();
     bool rec = true;
     uint64_t extra = 0; // w1's high half: a fast call's CALL register

@@ -317,12 +317,16 @@ static bool rove_step_tables(const void** all, const void** hook, const void** h
     for (LuauOpcode op : hooked)
         hook[op] = step;
     // A frame the reconstruction trace does not record (ROVE_CALLINFO_NORECON): the
-    // logger's ops plus what the trace still follows in it.
+    // logger's ops plus what the trace still follows in it (returns, upvalue closes,
+    // and the stores that make a table's snapshot stale).
     for (int i = 0; i < 256; i++)
         hookrecon[i] = hook[i];
     hookrecon[LOP_RETURN] = step;
     hookrecon[LOP_CLOSEUPVALS] = step;
     hookrecon[LOP_PREPVARARGS] = step;
+    // stores the logger does not hook: a snapshotted table they write is taken again
+    hookrecon[LOP_SETTABLEN] = step;
+    hookrecon[LOP_SETLIST] = step;
     return true;
 }
 

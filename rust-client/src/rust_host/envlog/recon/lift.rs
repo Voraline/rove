@@ -191,13 +191,19 @@ pub struct Index {
     pub children: Vec<Vec<u32>>,
     /// Tables made while traced (empty when made).
     pub created: HashSet<u32>,
+    /// Table id -> the reads and writes of it, in order.
+    pub touches: HashMap<u32, Vec<NodeId>>,
 }
 
 impl Index {
     pub fn new(g: &Graph) -> Index {
         let mut writes: HashMap<u32, Vec<NodeId>> = HashMap::new();
         let mut created = HashSet::new();
+        let mut touches: HashMap<u32, Vec<NodeId>> = HashMap::new();
         for (i, n) in g.nodes.iter().enumerate() {
+            if n.kind == K::TWrite || n.kind == K::TRead {
+                touches.entry(n.x).or_default().push(i as NodeId);
+            }
             if n.kind == K::TWrite {
                 writes.entry(n.x).or_default().push(i as NodeId);
             } else if n.kind == K::TNew && n.val.tt == T_TABLE {
@@ -214,22 +220,44 @@ impl Index {
                 children[f.parent as usize].push(i as u32);
             }
         }
-        Index { writes, call_frame, children, created }
+        Index { writes, call_frame, children, created, touches }
     }
 
-    /// A table's contents just before node `at`: its first snapshot and the
-    /// script's writes since (None: not snapshotted).
+    /// A table's contents just before node `at`: its snapshot then and the script's
+    /// writes since (None: not snapshotted). The snapshot is the last one taken before
+    /// `at`, or the next one if the table is not used between `at` and it: the engine
+    /// snapshots a table again only when the last one no longer holds (code it did not
+    /// trace wrote it), at the first use after that, which is where a call that reads
+    /// it finds its contents.
     pub fn contents_at(&self, g: &Graph, tid: u32, at: NodeId) -> Option<Vec<(Val, Val)>> {
-        let mut v: Vec<(Val, Val)> = match g.snaps.get(&tid) {
-            Some(Some(snap)) => snap.clone(),
-            Some(None) => return None,
-            None if self.created.contains(&tid) => Vec::new(),
+        let list = g.snaps.get(&tid);
+        let prev = list.and_then(|l| l.iter().rev().find(|(p, _)| *p <= at));
+        let next = list.and_then(|l| l.iter().find(|(p, _)| *p > at));
+        let used_before = |p: NodeId| {
+            self.touches.get(&tid).is_some_and(|t| {
+                let i = t.partition_point(|&n| n < at);
+                i < t.len() && t[i] < p
+            })
+        };
+        let (from, snap) = match (prev, next) {
+            (_, Some((p, s))) if prev.is_none() || !used_before(*p) => (*p, s),
+            (Some((p, s)), _) => (*p, s),
+            (None, None) if self.created.contains(&tid) => (0, &None::<Vec<(Val, Val)>>),
+            (None, None) => return None,
+            _ => return None,
+        };
+        let mut v: Vec<(Val, Val)> = match snap {
+            Some(snap) => snap.clone(),
+            None if list.is_none() => Vec::new(),
             None => return None,
         };
         if let Some(ws) = self.writes.get(&tid) {
             for &w in ws {
                 if w >= at {
                     break;
+                }
+                if w < from {
+                    continue;
                 }
                 let key = g.node(g.arg(w, 0)).val;
                 let val = g.node(w).val;
