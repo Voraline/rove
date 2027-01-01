@@ -17,7 +17,6 @@
 
 #include "api/audio/audio_device.h"
 #include "api/audio/audio_device_defines.h"
-#include "api/audio/builtin_audio_processing_builder.h"
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
 #include "api/audio_options.h"
@@ -582,8 +581,6 @@ rlw_engine* rlw_engine_new(const char* field_trials, const char* ignore_networks
   deps.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
   deps.video_encoder_factory = std::make_unique<NoVideoEncoders>();
   deps.video_decoder_factory = std::make_unique<NoVideoDecoders>();
-  // The real factory gets an AudioProcessing too (render side feeds AEC; nothing on the wire).
-  deps.audio_processing_builder = std::make_unique<webrtc::BuiltinAudioProcessingBuilder>();
   webrtc::EnableMedia(deps);
   e.factory = webrtc::CreateModularPeerConnectionFactory(std::move(deps));
   if (!e.factory) {

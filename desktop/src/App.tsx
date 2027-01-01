@@ -15,13 +15,14 @@ import { Monitor } from "./pages/Monitor";
 import { Play } from "./pages/Play";
 import { Servers } from "./pages/Servers";
 import { Settings } from "./pages/Settings";
+import { Voice } from "./pages/Voice";
 import { Tour } from "./tour/Tour";
 import { registerAccounts } from "./wizard-ai/agent";
 import { WizardPanel } from "./wizard-ai/WizardPanel";
 import { modKey } from "./lib/platform";
 
 const UiPreview = lazy(() => import("./pages/UiPreview").then(({ UiPreview }) => ({ default: UiPreview })));
-const PAGES = { home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, files: Files, monitor: Monitor, uipreview: UiPreview, settings: Settings };
+const PAGES = { home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, files: Files, monitor: Monitor, uipreview: UiPreview, voice: Voice, settings: Settings };
 
 export function App() {
   const page = useStore((s) => s.page);

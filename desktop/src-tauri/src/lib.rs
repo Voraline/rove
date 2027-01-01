@@ -971,6 +971,19 @@ async fn net_control(
 }
 
 #[tauri::command]
+fn voice_send(state: State<'_, AppState>, ids: Vec<u32>, frame: Value) -> Res<()> {
+    let allowed = match frame["op"].as_str() {
+        Some("voice_clip") => true,
+        Some("live") => matches!(frame["action"].as_str(), Some("voice.play" | "voice.stop" | "voice.leave" | "voice.status" | "voice.scripts")),
+        _ => false,
+    };
+    if !allowed {
+        return Err("Unknown voice request".into());
+    }
+    Ok(state.manager.voice(&ids, &frame)?)
+}
+
+#[tauri::command]
 fn execute(state: State<'_, AppState>, ids: Vec<u32>, source: String) -> Res<Vec<Value>> {
     if source.trim().is_empty() {
         return Err("The script is empty".into());
@@ -1161,6 +1174,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            voice_send,
             report_send,
             discord_call,
             discord_open,

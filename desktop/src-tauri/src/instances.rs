@@ -729,6 +729,7 @@ impl Manager {
             command.arg("--credential-file").arg(&path);
             handoff = Some(path);
         }
+        command.env("ROVE_VOICE", "1");
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -856,6 +857,13 @@ impl Manager {
             return;
         }
         match kind.as_str() {
+            "live_reply" if frame["id"].as_str().is_some_and(|v| v.starts_with("voice-")) => {
+                if frame["ok"].as_bool() == Some(false) {
+                    inner.log(id, "error", format!("Voice: {}", frame["error"].as_str().unwrap_or("failed")));
+                } else if frame["id"].as_str() == Some("voice-status") {
+                    inner.log(id, "input", format!("Voice: {}", frame["data"]));
+                }
+            }
             // A script's setclipboard, for the app to copy (rove-web clients).
             "clipboard" => {
                 let Some(text) = frame["text"].as_str().map(str::to_owned) else { return };
@@ -1182,6 +1190,21 @@ impl Manager {
             // has every line the run printed before this.
             (self.emit)("rove://api-mark", json!({"id": id, "text": text, "seq": inner.next_seq.saturating_sub(1)}));
         }
+    }
+
+    pub fn voice(&self, ids: &[u32], frame: &Value) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut sent = 0;
+        for inst in inner.instances.iter_mut().filter(|i| ids.contains(&i.id) && i.ended_at.is_none()) {
+            if let Some(stdin) = inst.stdin.as_mut() {
+                send(stdin, frame).map_err(|e| e.to_string())?;
+                sent += 1;
+            }
+        }
+        if sent == 0 {
+            return Err("No running client is selected".into());
+        }
+        Ok(())
     }
 
     pub fn execute(&self, ids: &[u32], source: &str) -> Vec<Value> {
