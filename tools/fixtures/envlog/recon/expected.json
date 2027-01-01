@@ -112,7 +112,13 @@
         "structure": [
             "32 rounds",
             "0x9E3779B9"
-        ]
+        ],
+        "verified_fns": [
+            "encrypt"
+        ],
+        "mkvm_verified_fns": [],
+        "pvmify_verified_fns": [],
+        "pmedium_verified_fns": []
     },
     "r04-xtea": {
         "variants": [

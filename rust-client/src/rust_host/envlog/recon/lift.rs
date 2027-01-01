@@ -481,7 +481,27 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
                     }
                     (n, t)
                 }
-                K::Unknown | K::Lit | K::Global | K::LoopIdx | K::Closure | K::TNew => (n, false),
+                K::Lit => {
+                    // A constant that is one of two by a data branch just before it (`bit == 1 and
+                    // "1" or "0"`: the branch, then a LOADK in the arm it took) follows the data.
+                    let mut t = false;
+                    for back in 1..=2u32 {
+                        if n < first + back {
+                            break;
+                        }
+                        let pn = n - back;
+                        let pd = g.node(pn);
+                        if pd.frame != nd.frame {
+                            continue;
+                        }
+                        // (not inside a while loop: an interpreter's dispatch branches on its
+                        // data all the time, and its constants are its own)
+                        t = pd.kind == K::Guard && pd.x != 2 && in_ext(pn) && taint[idx(pn)] && nd.pc > pd.pc && nd.pc <= pd.pc + 4 && !g.in_back_loop(nd.frame, pd.pc);
+                        break;
+                    }
+                    (n, t)
+                }
+                K::Unknown | K::Global | K::LoopIdx | K::Closure | K::TNew => (n, false),
                 _ => {
                     let t = g.args_of(n).iter().any(|a| *a != NONE && t_of(*a, &canon, &taint));
                     (n, t)

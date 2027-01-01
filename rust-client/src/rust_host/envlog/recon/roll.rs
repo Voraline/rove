@@ -26,6 +26,9 @@ pub enum Gx {
     Carry(u32, u32, u32),
     /// The value template statement `t` had `m` iterations before loop `l` ended.
     After(u32, u32, u32),
+    /// One of two constants by the way data branch `g` (a template guard) went that
+    /// iteration: `t` when it jumped, `f` when not (`bit == 1 and "1" or "0"`).
+    Sel { g: u32, t: Val, f: Val },
 }
 
 impl Gx {
@@ -39,7 +42,7 @@ impl Gx {
     }
     fn refs(&self) -> Option<u32> {
         match self {
-            Gx::Ref(t, _) | Gx::Carry(t, _, _) | Gx::After(t, _, _) => Some(*t),
+            Gx::Ref(t, _) | Gx::Carry(t, _, _) | Gx::After(t, _, _) | Gx::Sel { g: t, .. } => Some(*t),
             _ => None,
         }
     }
@@ -78,6 +81,9 @@ pub struct Rolled {
     pub dead: Vec<bool>,
     /// The loop a template statement belongs to (innermost).
     pub owner: Vec<Option<u32>>,
+    /// Template guards that went both ways across their loop's iterations (no assert: a `Sel`
+    /// reads them).
+    pub varied: std::collections::HashSet<u32>,
 }
 
 struct Ctx<'a> {
@@ -89,22 +95,45 @@ struct Ctx<'a> {
     dead: Vec<bool>,
     owner: Vec<Option<u32>>,
     work: u64,
+    varied: std::collections::HashSet<u32>,
 }
 
 pub fn roll(lf: &Lifted) -> Rolled {
     let n = lf.stmts.len();
+    // A data branch that went both ways in this call (not a while loop's test): the same op
+    // either way, so the iterations line up (the way it went is read by `Sel`).
+    let mut ways: HashMap<(u32, u32), u8> = HashMap::new();
+    for s in &lf.stmts {
+        if s.k == SK::Guard && s.aux != 2 && !s.wloop {
+            *ways.entry((s.proto, s.pc)).or_insert(0) |= 1 << s.aux;
+        }
+    }
+    let shapes = lf
+        .stmts
+        .iter()
+        .map(|s| {
+            if s.k == SK::Guard && ways.get(&(s.proto, s.pc)) == Some(&3) && !s.wloop {
+                let mut x = s.clone();
+                x.aux = 3;
+                x.shape()
+            } else {
+                s.shape()
+            }
+        })
+        .collect();
     let mut cx = Ctx {
         lf,
-        shapes: lf.stmts.iter().map(|s| s.shape()).collect(),
+        shapes,
         gen: lf.stmts.iter().map(|s| s.args.iter().map(Gx::of).collect()).collect(),
         outs: lf.outputs.iter().map(Gx::of).collect(),
         loops: Vec::new(),
         dead: vec![false; n],
         owner: vec![None; n],
         work: 0,
+        varied: Default::default(),
     };
     let items = cx.level(0, n as u32, None);
-    Rolled { gen: cx.gen, outs: cx.outs, loops: cx.loops, items, dead: cx.dead, owner: cx.owner }
+    Rolled { gen: cx.gen, outs: cx.outs, loops: cx.loops, items, dead: cx.dead, owner: cx.owner, varied: cx.varied }
 }
 
 const MAX_WORK: u64 = 60_000_000;
@@ -237,6 +266,11 @@ impl<'a> Ctx<'a> {
 
     fn try_roll(&mut self, s0: u32, p: u32, c: u32, lid: u32, _wg: bool, exit: Option<u32>) -> Option<HashMap<u32, Carry>> {
         let (tpl, rew, carried) = self.plan(s0, p, c, lid, exit)?;
+        for j in 0..p {
+            if self.varies(s0, p, c, j) {
+                self.varied.insert(s0 + j);
+            }
+        }
         for ((t, o), g) in tpl {
             self.gen[t as usize][o as usize] = g;
         }
@@ -248,6 +282,12 @@ impl<'a> Ctx<'a> {
             }
         }
         Some(carried)
+    }
+
+    /// Template statement j is a guard that went both ways across the c iterations.
+    fn varies(&self, s0: u32, p: u32, c: u32, j: u32) -> bool {
+        let st = &self.lf.stmts[(s0 + j) as usize];
+        st.k == SK::Guard && st.aux != 2 && (1..c).any(|k| self.lf.stmts[(s0 + k * p + j) as usize].aux != st.aux)
     }
 
     /// The generalised operands of the template and the references to rewrite.
@@ -271,6 +311,39 @@ impl<'a> Ctx<'a> {
                 }
             }
         };
+        // A while loop that ran once: the computation before it that its condition reads has a
+        // copy in the body (same op and site, one period on) that feeds the next check. What the
+        // copy before the loop read, the body's copy reads from the body: the loop's variables,
+        // their values before the loop the inits (TEA's `while #msg % 8 ~= 0 do msg = msg ..
+        // "\0" end`: #msg before, #msg2 inside; msg is msg2 one iteration back).
+        let mut pre: Vec<(Gx, u32)> = Vec::new();
+        if c == 1 && exit.is_some() {
+            let mut bad: Vec<Gx> = Vec::new();
+            let mut put = |pre: &mut Vec<(Gx, u32)>, k: Gx, u: u32| match pre.iter().find(|x| x.0 == k) {
+                Some(x) if x.1 != u => bad.push(k),
+                Some(_) => {}
+                None => pre.push((k, u)),
+            };
+            for m in 1..=p.min(s0) {
+                let t = s0 - m;
+                if self.dead[t as usize] || self.shapes[t as usize] != self.shapes[(t + p) as usize] || self.gen[t as usize].len() != self.gen[(t + p) as usize].len() {
+                    continue;
+                }
+                put(&mut pre, Gx::Ref(t, 0), t + p);
+                for o in 0..self.gen[t as usize].len() {
+                    let (x, y) = (self.gen[t as usize][o].clone(), self.gen[(t + p) as usize][o].clone());
+                    if x == y || matches!(x, Gx::Lin { .. } | Gx::Val(_) | Gx::Seq { .. }) {
+                        continue;
+                    }
+                    if let Gx::Ref(u, 0) = y {
+                        if inside(u) && !x.refs().is_some_and(inside) {
+                            put(&mut pre, x, u);
+                        }
+                    }
+                }
+            }
+            pre.retain(|x| !bad.contains(&x.0));
+        }
         for j in 0..p {
             let nops = self.gen[(s0 + j) as usize].len();
             for k in 1..c {
@@ -282,6 +355,13 @@ impl<'a> Ctx<'a> {
                 self.work += c as u64;
                 let at = |k: u32| &self.gen[(s0 + k * p + j) as usize][o];
                 let last = at(c - 1).clone();
+                if let Some(&(_, u)) = pre.iter().find(|x| x.0 == last) {
+                    if !set_init(&mut carried, u, 1, last.clone()) {
+                        return None;
+                    }
+                    tpl.push(((s0 + j, o as u32), Gx::Carry(u, 1, lid)));
+                    continue;
+                }
                 let g = match &last {
                     Gx::Ref(t, r) if inside(*t) => {
                         let kt = (t - s0) / p;
@@ -320,7 +400,23 @@ impl<'a> Ctx<'a> {
                     }
                     Gx::Lin { .. } | Gx::Val(_) => {
                         let vals: Vec<Gx> = (0..c).map(|k| at(k).clone()).collect();
-                        gen_lits(&vals, lid)?
+                        match self.sel_of(s0, p, c, j, &vals) {
+                            Some(x) => x,
+                            None => gen_lits(&vals, lid)?,
+                        }
+                    }
+                    Gx::Sel { g: gt, t, f } if inside(*gt) => {
+                        // (a select of an inner loop: the same guard of each iteration)
+                        let jt = (gt - s0) % p;
+                        if (gt - s0) / p != c - 1 {
+                            return None;
+                        }
+                        for k in 0..c {
+                            if *at(k) != (Gx::Sel { g: s0 + k * p + jt, t: *t, f: *f }) {
+                                return None;
+                            }
+                        }
+                        Gx::Sel { g: s0 + jt, t: *t, f: *f }
                     }
                     other => {
                         // Must be the same in every iteration (and not inside).
@@ -416,6 +512,51 @@ impl<'a> Ctx<'a> {
             }
         }
         Some((tpl, rew, carried))
+    }
+}
+
+impl<'a> Ctx<'a> {
+    /// Constants that are one of two by the way a guard earlier in the same iteration went.
+    fn sel_of(&self, s0: u32, p: u32, c: u32, j: u32, vals: &[Gx]) -> Option<Gx> {
+        let plain: Vec<Val> = vals
+            .iter()
+            .map(|v| match v {
+                Gx::Lin { c0, terms } if terms.is_empty() => Some(Val::num(*c0)),
+                Gx::Val(x) => Some(*x),
+                _ => None,
+            })
+            .collect::<Option<Vec<Val>>>()?;
+        if plain.iter().all(|v| *v == plain[0]) {
+            return None;
+        }
+        for jg in (0..j).rev() {
+            if !self.varies(s0, p, c, jg) {
+                continue;
+            }
+            let mut by: [Option<Val>; 2] = [None, None];
+            let mut ok = true;
+            for k in 0..c {
+                let a = self.lf.stmts[(s0 + k * p + jg) as usize].aux as usize;
+                if a > 1 {
+                    ok = false;
+                    break;
+                }
+                match by[a] {
+                    Some(v) if v != plain[k as usize] => {
+                        ok = false;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => by[a] = Some(plain[k as usize]),
+                }
+            }
+            if ok {
+                if let [Some(f), Some(t)] = by {
+                    return Some(Gx::Sel { g: s0 + jg, t, f });
+                }
+            }
+        }
+        None
     }
 }
 

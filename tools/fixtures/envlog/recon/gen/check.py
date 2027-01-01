@@ -32,6 +32,16 @@ for name, e in exp.items():
         probs = []
         if v in e.get("verify", []) and not verified: probs.append("not verified")
         if v in e.get("no_verify", []) and verified: probs.append("verified but must not be: " + verified[0])
+        # per function (block name as written): verified_fns must each have a verified block,
+        # partial_fns none (a block that does not hold for every input must not say verified)
+        status = {}
+        for h in heads:
+            m = re.match(r"== (\S+) \((\w+)", h)
+            if m: status.setdefault(m.group(1), set()).add(m.group(2))
+        for f in e.get(v + "_verified_fns", e.get("verified_fns", [])):
+            if "verified" not in status.get(f, set()): probs.append("%s not verified" % f)
+        for f in e.get(v + "_partial_fns", e.get("partial_fns", [])):
+            if "verified" in status.get(f, set()): probs.append("%s verified but must not be" % f)
         for k in ("alg", "structure", "captured"):
             for sub in e.get(v + "_" + k, e.get(k, [])):
                 if sub not in text: probs.append("%s missing %r" % (k, sub))

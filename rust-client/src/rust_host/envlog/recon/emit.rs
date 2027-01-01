@@ -513,6 +513,12 @@ impl<'a> Em<'a> {
             Gx::Atom(e) => self.ex_atom(e),
             Gx::Carry(t, d, _) => atom(self.cvar.get(&(*t, *d)).cloned().unwrap_or_else(|| "nil".into())),
             Gx::After(t, m, _) => atom(self.cvar.get(&(*t, m + 1)).cloned().unwrap_or_else(|| "nil".into())),
+            Gx::Sel { g, t, f } => {
+                let b = self.var.get(&(*g, 0)).cloned().unwrap_or_else(|| "false".into());
+                let tv = val_text(self.g, *t).unwrap_or_else(|| "nil".into());
+                let fv = val_text(self.g, *f).unwrap_or_else(|| "nil".into());
+                E { s: format!("(if {b} then {tv} else {fv})"), p: 100 }
+            }
         }
     }
 
@@ -688,6 +694,17 @@ impl<'a> Em<'a> {
             }
             SK::Guard => {
                 if s.aux == 2 {
+                    return;
+                }
+                if self.rl.varied.contains(&t) {
+                    // Both ways across the loop's iterations: what depended on it is a `Sel`.
+                    let read = self.rl.gen.iter().enumerate().any(|(x, ops)| !self.rl.dead[x] && ops.iter().any(|g| matches!(g, Gx::Sel { g, .. } if *g == t)));
+                    if read {
+                        let cond = self.guard_cond(t, true);
+                        let n = self.nm.fresh("jumped");
+                        self.line(format!("local {n} = {cond}"));
+                        self.var.insert((t, 0), n);
+                    }
                     return;
                 }
                 let line = self.line_of(t);
@@ -997,7 +1014,16 @@ impl Em<'_> {
                     return None;
                 }
                 let x = self.g.arg(m, 0);
-                (x != NONE && self.g.node(x).kind == K::Param && self.g.node(x).frame == self.lf.frame).then(|| self.params.get(self.g.node(x).x as usize).map(|pn| format!("#{pn}"))).flatten()
+                if x == NONE {
+                    return None;
+                }
+                if self.g.node(x).kind == K::Param && self.g.node(x).frame == self.lf.frame {
+                    return self.params.get(self.g.node(x).x as usize).map(|pn| format!("#{pn}"));
+                }
+                // A string the function made (msg padded by a loop before): its variable.
+                let t = self.lf.stmts.iter().position(|s| s.node == x)? as u32;
+                let v = self.var.get(&(t, 0)).or_else(|| self.cvar.get(&(t, 1)))?;
+                Some(format!("#{v}"))
             };
             let k = match nd.kind {
                 K::Lit => Ok(None),
