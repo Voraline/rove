@@ -1115,6 +1115,15 @@ impl<'a> Renderer<'a> {
                 let (keys, _) = self.keys_of(v);
                 let multi = self.an.func_multi.contains(vid);
                 let group = self.an.func_group.get(vid).copied().filter(|g| !self.rendered_groups.contains(g));
+                // A handler the engine runs, mentioned before its Connect
+                // is rendered (in a table of a body rendered earlier, an
+                // obfuscator VM's register table): no binding here, so its
+                // body and name go to the Connect (owner's OB test: the
+                // Heartbeat handler's body was a local inside the click
+                // handler and the Connect got an empty stub; OB_17 lost).
+                if multi && group.is_some_and(|g| self.an.connect_owned.contains(&g) && !self.owned.contains(&g)) {
+                    return Expr::v(self.func_stub(kind, name, *line, params, *vararg));
+                }
                 if multi {
                     let hint = name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "handler".into());
                     let d = self.def_or_ref(&keys, true, &hint, true);

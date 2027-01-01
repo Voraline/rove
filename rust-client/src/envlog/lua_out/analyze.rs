@@ -40,6 +40,9 @@ pub struct Analysis {
     pub owner: HashMap<usize, Vec<usize>>,
     /// Func vid -> the group whose body is that function's runs.
     pub func_group: HashMap<Vid, usize>,
+    /// Groups whose body opens at a Connect (the engine runs them: their
+    /// body must be the function that Connect hands over).
+    pub connect_owned: HashSet<usize>,
     /// Events not rendered on their own.
     pub absorbed: HashSet<usize>,
     /// Spawn / Connect event -> the Call it absorbed; Call -> the Load it absorbed.
@@ -1040,12 +1043,16 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         if a.func_group.is_empty() {
             break;
         }
-        let (func_group, groups, owner) = (&a.func_group, &a.groups, &mut a.owner);
+        let (func_group, groups, owner, connect_owned) = (&a.func_group, &a.groups, &mut a.owner, &mut a.connect_owned);
+        let is_connect = matches!(e.kind, EventKind::Connect { .. });
         handler_slots(&e.kind, &mut |v| {
             if let Some(&g) = func_group.get(&v) {
                 // A thread's body cannot open inside itself.
                 if !groups[g].tids.contains(&e.tid) && owned_func_groups.insert(g) {
                     owner.entry(i).or_default().push(g);
+                    if is_connect {
+                        connect_owned.insert(g);
+                    }
                 }
             }
         });

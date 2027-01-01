@@ -293,3 +293,32 @@ fn an_operator_metamethod_set_later_is_not_moved_into_the_metatable() {
     assert!(t.contains("setmetatable({}, {})"), "{t}");
     assert!(!t.contains("__concat"), "{t}");
 }
+
+/// Owner's OB test (OB_17): a Heartbeat handler first mentioned in a table
+/// inside another handler's body (the VM's register table in the click
+/// handler, rendered at the click Connect, before the Heartbeat Connect):
+/// its body goes to its own Connect, not to a local inside the click
+/// handler that the Connect cannot see (it got an empty stub).
+#[test]
+fn a_handler_mentioned_in_an_earlier_body_gets_its_body_at_its_connect() {
+    let mut b = B::new("hb.lua");
+    let h1 = func(30, None, 3, &[]);
+    let h2 = func(31, Some("x"), 3, &[]);
+    let s1 = Value::Userdata { vid: 10, ty: "RBXScriptSignal".into() };
+    let s2 = Value::Userdata { vid: 11, ty: "RBXScriptSignal".into() };
+    b.ev(1, 2, EventKind::Connect { signal: s1, how: ConnectHow::Connect, func: h1.clone(), conn: Value::Conn { vid: 12 } });
+    b.ev(1, 3, EventKind::Connect { signal: s2, how: ConnectHow::Connect, func: h2.clone(), conn: Value::Conn { vid: 13 } });
+    b.thread(3, 1, SpawnHow::Callback, h2.clone());
+    b.ev(3, 5, call(builtin("print"), None, vec![s("OB_17 vm heartbeat")], None));
+    b.thread(2, 1, SpawnHow::Callback, h1.clone());
+    let regs = Value::Table { vid: 40, array: vec![n(1.0), h2.clone()], hash: vec![], more: 0, depth_cut: false, mt: None };
+    b.ev(2, 4, call(builtin("type"), None, vec![regs], Some(vec![s("table")])));
+    b.ev(2, 4, call(builtin("print"), None, vec![s("OB_16 vm click handler")], None));
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("type({1, function() --[["), "{t}");
+    let p16 = t.find("print(\"OB_16 vm click handler\")").expect(t);
+    let p17 = t.find("\n\tprint(\"OB_17 vm heartbeat\")").expect(t);
+    assert!(p16 < p17, "{t}");
+    assert!(t.contains(":Connect(x)"), "{t}");
+}
