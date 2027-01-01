@@ -407,6 +407,10 @@ impl Graph {
         self.name_ids.insert(s.to_string(), i);
         i
     }
+    /// An object's address in the run (envdeep: the same in every window of a deep trace).
+    pub fn obj_ptr(&self, obj: u32) -> Option<u64> {
+        self.objptr.get(obj as usize).copied()
+    }
     pub fn fn_name(&self, obj: u32) -> Option<&str> {
         let ptr = *self.objptr.get(obj as usize)?;
         self.cnames.get(&ptr).map(String::as_str)

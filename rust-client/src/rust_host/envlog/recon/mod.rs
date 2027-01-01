@@ -595,8 +595,9 @@ fn too_large(g: &Graph, root: u32, stmts: usize) {
 /// function, functions already rebuilt verified, and the too-large memo.
 #[derive(Default)]
 struct Cross {
-    scored: HashMap<u32, u32>,
-    verified: HashSet<u32>,
+    /// By closure address (an interpreter VM's virtual functions are closures of one proto).
+    scored: HashMap<u64, u32>,
+    verified: HashSet<u64>,
     large: HashMap<u32, u32>,
 }
 
@@ -675,10 +676,11 @@ fn score_frames(g: &Graph, ix: &Index, frames: &mut dyn Iterator<Item = u32>, in
         let skip = CROSS.with(|c| {
             let mut c = c.borrow_mut();
             let Some(c) = c.as_mut() else { return false };
-            if c.verified.contains(&f.proto) {
+            let Some(cl) = g.obj_ptr(f.closure) else { return false };
+            if c.verified.contains(&cl) {
                 return true;
             }
-            let n = c.scored.entry(f.proto).or_insert(0);
+            let n = c.scored.entry(cl).or_insert(0);
             *n += 1;
             *n > CROSS_SCORED
         });
@@ -913,12 +915,13 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
                     continue;
                 }
                 if a.status == "verified" {
-                    let p = g.frames[frames[0] as usize].proto;
-                    CROSS.with(|c| {
-                        if let Some(c) = c.borrow_mut().as_mut() {
-                            c.verified.insert(p);
-                        }
-                    });
+                    if let Some(p) = g.obj_ptr(g.frames[frames[0] as usize].closure) {
+                        CROSS.with(|c| {
+                            if let Some(c) = c.borrow_mut().as_mut() {
+                                c.verified.insert(p);
+                            }
+                        });
+                    }
                 }
                 algs.push(a);
             }

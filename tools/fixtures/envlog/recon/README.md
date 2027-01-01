@@ -31,5 +31,7 @@ Baseline (crypto build efee5bda5): every variant prints the same outputs as its 
 `<name>-PVmify.luau` / `<name>-PMedium.luau` (envdeep, 1 Jan): the plain scripts r00-r13 built by the open-source
 Prometheus obfuscator (MIT) with its `Vmify` and `Medium` presets: one interpreter VM around the whole script,
 every function a closure of it (the generic VM case; nothing in the lifter knows Prometheus). expected.json
-variants `pvmify` / `pmedium` hold what the reconstruction reaches on them (unit test with ROVE_RECON_MS=60000):
-16 of 26 name the plain form's algorithm and structure, 10 of the 20 whose plain form verifies verify.
+variants `pvmify` / `pmedium` hold what trace deep's reconstruction reaches on them (unit test recon_files with
+ROVE_RECON_EXTRA='{"trace":"deep"}' ROVE_RECON_MS=60000): 17 of 26 rebuild a verified function (the plain
+form's algorithm named in 7). A normal trace rebuilds 2-4 of them (descend-on-reject and the vmflow retry are
+deep only).

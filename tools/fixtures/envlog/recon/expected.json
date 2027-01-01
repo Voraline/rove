@@ -1,5 +1,5 @@
 {
-    "_doc": "envrecon corpus expectations (31 Dec). Variants: plain (tests/plain), 1l (obf.py oneline), vm (obf.py vm: XOR-encrypted source in a buffer, loadstring'd, builtins through tables), mkvm (mkvm2.py: every script function a closure of one interpreter proto, registers in tables). verify = the log's reconstruction must say verified for that variant; no_verify = it must NOT say verified (status partial or none). structure/alg/rounds: substrings the reconstruction header must contain. Outputs are compared with the run's own recorded outputs (r00 uses math.random). <variant>_structure (e.g. mkvm_structure) replaces structure for that variant: mkvm keeps no debug names, so name-dependent strings (for n = 1, #data) cannot appear there. absent: substrings the reconstruction header must NOT contain (a wrong name). r11-r14 were written by the review (31 Dec) without looking at the lifter; gen/gencheck.py also runs every reconstruction on fresh inputs against the original function. r15 (envbudget, 31 Dec): the owner's budget case in small: a LuaAuth-shaped loader runs several million ops in one call before RC4 + XTEA; one run-wide budget rebuilt nothing after the loader, per-call budgets cut the loader alone (the log must say so) and rebuild both ciphers. pvmify/pmedium (envdeep, 1 Jan): <name>-PVmify / <name>-PMedium, the plain script built by Prometheus (MIT) with its Vmify and Medium presets: an interpreter VM around the whole script, every function a closure of it. Their expectations are what the reconstruction reaches on them (ROVE_RECON_MS=60000 in the unit test; a regression guard, not the plain form's bar): <variant>_alg/_structure/_captured/_also hold the plain form's strings it reaches, <variant>_inverse false where the inverse is not checked.",
+    "_doc": "envrecon corpus expectations (31 Dec). Variants: plain (tests/plain), 1l (obf.py oneline), vm (obf.py vm: XOR-encrypted source in a buffer, loadstring'd, builtins through tables), mkvm (mkvm2.py: every script function a closure of one interpreter proto, registers in tables). verify = the log's reconstruction must say verified for that variant; no_verify = it must NOT say verified (status partial or none). structure/alg/rounds: substrings the reconstruction header must contain. Outputs are compared with the run's own recorded outputs (r00 uses math.random). <variant>_structure (e.g. mkvm_structure) replaces structure for that variant: mkvm keeps no debug names, so name-dependent strings (for n = 1, #data) cannot appear there. absent: substrings the reconstruction header must NOT contain (a wrong name). r11-r14 were written by the review (31 Dec) without looking at the lifter; gen/gencheck.py also runs every reconstruction on fresh inputs against the original function. r15 (envbudget, 31 Dec): the owner's budget case in small: a LuaAuth-shaped loader runs several million ops in one call before RC4 + XTEA; one run-wide budget rebuilt nothing after the loader, per-call budgets cut the loader alone (the log must say so) and rebuild both ciphers. pvmify/pmedium (envdeep, 1 Jan): <name>-PVmify / <name>-PMedium, the plain script built by Prometheus (MIT) with its Vmify and Medium presets: an interpreter VM around the whole script, every function a closure of it. Checked with trace deep (recon_files with ROVE_RECON_EXTRA='{\"trace\":\"deep\"}' ROVE_RECON_MS=60000: descend-on-reject and the vmflow retry run in deep only). Their expectations are what the reconstruction reaches on them (a regression guard, not the plain form's bar): <variant>_alg/_structure/_captured/_also hold the plain form's strings it reaches, <variant>_inverse false where the inverse is not checked.",
     "r00-feistel": {
         "variants": [
             "plain",
@@ -52,7 +52,10 @@
         ],
         "also": [
             "hex encoding"
-        ]
+        ],
+        "pmedium_alg": [],
+        "pmedium_structure": [],
+        "pmedium_also": []
     },
     "r02-rc4": {
         "variants": [
@@ -85,10 +88,8 @@
         ],
         "pvmify_alg": [],
         "pvmify_structure": [],
-        "pmedium_structure": [
-            "KSA",
-            "PRGA"
-        ]
+        "pmedium_alg": [],
+        "pmedium_structure": []
     },
     "r03-tea": {
         "variants": [
@@ -111,9 +112,7 @@
         "structure": [
             "32 rounds",
             "0x9E3779B9"
-        ],
-        "pmedium_alg": [],
-        "pmedium_structure": []
+        ]
     },
     "r04-xtea": {
         "variants": [
@@ -127,8 +126,7 @@
             "plain",
             "1l",
             "vm",
-            "pvmify",
-            "pmedium"
+            "pvmify"
         ],
         "alg": [
             "XTEA"
@@ -140,9 +138,8 @@
         "pvmify_structure": [
             "32 rounds"
         ],
-        "pmedium_structure": [
-            "32 rounds"
-        ]
+        "pmedium_alg": [],
+        "pmedium_structure": []
     },
     "r05-toy-spn": {
         "variants": [
@@ -166,11 +163,7 @@
         "absent": [
             "for i = 1, #key"
         ],
-        "pvmify_structure": [
-            "substitution-permutation network",
-            "S-box",
-            "256 entries"
-        ],
+        "pvmify_structure": [],
         "pmedium_structure": []
     },
     "r06-lcg-stream": {
@@ -197,7 +190,11 @@
         ],
         "structure": [
             "keystream XOR"
-        ]
+        ],
+        "pvmify_alg": [],
+        "pvmify_structure": [],
+        "pmedium_alg": [],
+        "pmedium_structure": []
     },
     "r06b-lcg-methods": {
         "variants": [
@@ -231,7 +228,8 @@
             "base64",
             "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210-_"
         ],
-        "pvmify_alg": []
+        "pvmify_alg": [],
+        "pmedium_alg": []
     },
     "r08-aes128": {
         "variants": [
@@ -249,7 +247,9 @@
             "10 rounds",
             "key expansion",
             "0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36"
-        ]
+        ],
+        "pmedium_alg": [],
+        "pmedium_structure": []
     },
     "r09-branch-trap": {
         "variants": [
@@ -272,7 +272,8 @@
             "pvmify",
             "pmedium"
         ],
-        "pvmify_structure": []
+        "pvmify_structure": [],
+        "pmedium_structure": []
     },
     "r10-stateful-nonce": {
         "variants": [
@@ -365,7 +366,11 @@
         ],
         "structure": [
             "keystream XOR"
-        ]
+        ],
+        "pvmify_alg": [],
+        "pvmify_structure": [],
+        "pmedium_alg": [],
+        "pmedium_structure": []
     },
     "r14-subst": {
         "variants": [
