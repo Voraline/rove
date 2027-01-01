@@ -101,6 +101,9 @@ pub(crate) struct FlushState {
     pending: HashMap<u32, PendingEv>,
     pub end_messages: HashMap<u32, Option<String>>,
     alive: HashSet<u32>,
+    /// The last coroutine.close / task.cancel call ("coroutine.close at
+    /// L3"): the thread it ends (REC_END killed, right after) says so.
+    closing: Option<String>,
     closure_chunk: HashMap<usize, u32>,
     site_counts: HashMap<Site, u64>,
     /// Over-budget events folded since the last kept event, per site. They
@@ -317,6 +320,9 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
         let _ = lua.exec_raw::<()>((), |state| raw::rove_envlog_drain(state, &mut drain));
     }
     let annotations = ANNOTATIONS.with(|a| a.try_borrow_mut().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default());
+    // Hierarchy notes since the last flush index this flush's records.
+    let hier = std::mem::take(&mut run.hier);
+    run.hier_notes = 0;
     if drain.nrecs == 0 && annotations.is_empty() {
         return;
     }
@@ -387,6 +393,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     let world_guard = world_rc.as_ref().and_then(|w| w.try_borrow().ok());
     let world = world_guard.as_deref();
     let mut conv = Conv::new(lua, world, run);
+    conv.hier = hier;
     let mut by_token: HashMap<u32, Vec<Annotation>> = HashMap::new();
     let mut token_tid: HashMap<u32, u32> = HashMap::new();
     for (token, tid, a) in annotations {
@@ -462,6 +469,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
         let n = r.nvals as usize;
         conv.reset(run);
         conv.redacted = None;
+        conv.at = index;
         let order = run.flush.order + index as u64 + 1;
         let fold = if r.op == raw::REC_CALL { r.extra } else { 0 };
         let new_pending = |kind: PendKind| PendingEv { order, token: r.token, tid: r.tid, caller: caller.clone(), site, t_us: r.t_us, kind, api: None, flags: Vec::new(), notes: Vec::new(), loads: Vec::new(), redacted: false, light: false, light_args: false, fold };
@@ -599,6 +607,16 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     run.flush.pending.insert(r.token, p);
                     continue;
                 }
+                // A remote's payload keeps deeper tables (still under the
+                // node budgets).
+                let remote = if namecall {
+                    matches!(method.as_deref(), Some("FireServer" | "InvokeServer"))
+                } else {
+                    named.as_ref().is_some_and(|n| n.name.ends_with("FireServer") || n.name.ends_with("InvokeServer"))
+                };
+                if remote {
+                    conv.depth_max = convert::REMOTE_ARG_DEPTH;
+                }
                 for (i, a) in raw_args.iter().enumerate() {
                     let idx = v0 + 2 + i;
                     if code_arg && i == if named.as_ref().is_some_and(|n| n.name == "run_on_actor") { 1 } else { 0 } {
@@ -624,6 +642,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 }
                 conv.snaps.clear();
                 conv.strip_mt = None;
+                conv.depth_max = 0;
                 let (callee, self_) = if namecall {
                     let self_v = args.first().cloned();
                     let class = match &self_v {
@@ -676,6 +695,9 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     Callee::Method { method: m, .. } => Some(m.clone()),
                     _ => method.clone(),
                 };
+                if let Some(n) = name.as_deref().map(super::canonical).filter(|n| matches!(*n, "coroutine.close" | "task.cancel")) {
+                    run.flush.closing = Some(if caller.line > 0 { format!("{n} at L{}", caller.line) } else { n.to_owned() });
+                }
                 // pcall(f, …) / xpcall(f, h, …) running a script function:
                 // what the function does until the call returns ran inside it.
                 if matches!(name.as_deref().map(super::canonical), Some("pcall" | "xpcall" | "ypcall")) {
@@ -853,7 +875,21 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 };
                 if let Some(m) = message.as_deref().filter(|_| r.aux != 0 && r.aux != 2) {
                     let text = redact_text(run, m);
-                    done.push((order, Event { seq: 0, t_us: r.t_us, tid: r.tid, cat: Category::Errors, caller: Caller::default(), kind: EventKind::Error { message: text, uncaught: true, traceback_line: None }, flags: vec![], note: None, waited_us: None, errored: None }));
+                    // A coroutine's error goes back to its resumer
+                    // (coroutine.resume returns it, a wrap raises it in the
+                    // caller): not an uncaught error.
+                    let uncaught = !matches!(run.flush.threads.get(&r.tid).map(|t| t.how), Some(SpawnHow::CoroutineCreate | SpawnHow::CoroutineWrap));
+                    done.push((order, Event { seq: 0, t_us: r.t_us, tid: r.tid, cat: Category::Errors, caller: Caller::default(), kind: EventKind::Error { message: text, uncaught, traceback_line: None }, flags: vec![], note: None, waited_us: None, errored: None }));
+                }
+                // Closed by the script (coroutine.close / task.cancel): the
+                // calls it was waiting in never returned because of that.
+                if r.aux == 2 {
+                    let by = run.flush.closing.take().unwrap_or_else(|| "the script".to_owned());
+                    for (_, e) in done.iter_mut().rev().take_while(|(_, e)| e.tid == r.tid) {
+                        if let Some(n) = e.note.as_mut().filter(|n| n.ends_with("never returned")) {
+                            n.push_str(&format!(": {by} closed its thread"));
+                        }
+                    }
                 }
                 run.builder.thread_end(r.tid, result.clone());
                 done.push((order, Event { seq: 0, t_us: r.t_us, tid: r.tid, cat: Category::Tasks, caller: Caller::default(), kind: EventKind::ThreadEnd { result }, flags: vec![], note: None, waited_us: None, errored: None }));
@@ -861,6 +897,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             _ => {}
         }
     }
+    conv.at = usize::MAX;
     run.flush.order += recs.len() as u64 + 1;
     // Annotations for a call still waiting (a request that yields until the
     // reply) land on it now; the rest had no call to land on (a sink
@@ -1170,6 +1207,18 @@ fn apply_annotation(run: &Run, p: &mut PendingEv, a: Annotation) {
                 *resp_len = Some(l);
                 *resp_sha256 = Some(sha);
             }
+        }
+        Annotation::HttpFailed { refused, error } => {
+            if let Some(ApiDetail::Http { sent, .. }) = &mut p.api {
+                if refused {
+                    *sent = false;
+                }
+            }
+            p.notes.push(if refused {
+                format!("refused by the sandbox before sending (it reaches public addresses only; the script saw {error})")
+            } else {
+                format!("no answer ({error})")
+            });
         }
         Annotation::Load { chunk, origin, size, sha256, ok, error } => {
             p.loads.push(EventKind::Load { chunk, origin, size, sha256, ok, error });
@@ -1484,11 +1533,11 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
             if !more && call_name != "coroutine.yield" {
                 // The common case: one event, moved (no copies).
                 let kind = EventKind::Call { callee, self_, args, ret: ok.then_some(values), api };
-                done.push((order, mk(kind, flags, note, if ok { None } else { errored.or(Some("error".into())) })));
+                done.push((order, mk(kind, flags, note, if ok || status == raw::RES_NEVER { None } else { errored.or(Some("error".into())) })));
                 return;
             }
             let kind = EventKind::Call { callee, self_, args: args.clone(), ret: ok.then(|| values.clone()), api };
-            let mut ev = mk(kind, flags, note, if ok { None } else { errored.or(Some("error".into())) });
+            let mut ev = mk(kind, flags, note, if ok || status == raw::RES_NEVER { None } else { errored.or(Some("error".into())) });
             done.push((order, ev.clone()));
             for mut load in p.loads {
                 if let EventKind::Load { origin, sha256, .. } = &mut load {

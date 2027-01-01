@@ -167,6 +167,11 @@ pub(super) fn doc_of(id: &str, kind: &str, data_trace: bool) -> Option<Doc> {
 /// `envlog.lua_page` / `envlog.text_page {run, page?, line?}`: one page (about 4 MiB, zstd +
 /// base64 on the wire) with its line map, and the whole file's page list.
 pub(super) fn page_reply(id: &str, verb: &str, args: &Json) -> Result<Json, String> {
+    page_reply_split(id, verb, args, PAGE_REPLY_SPLIT)
+}
+
+/// `page_reply` with the size past which a page goes in parts.
+pub(super) fn page_reply_split(id: &str, verb: &str, args: &Json, split: usize) -> Result<Json, String> {
     let kind = kind_of(args, verb);
     let d = doc_of(id, kind, view_trace(args)).ok_or_else(|| format!("run not found: {id}"))?;
     let pages = d.pages();
@@ -178,14 +183,59 @@ pub(super) fn page_reply(id: &str, verb: &str, args: &Json) -> Result<Json, Stri
     let p = d.page(n)?;
     use base64::Engine as _;
     let z = zstd::bulk::compress(p.text.as_bytes(), 3).map_err(|e| e.to_string())?;
-    Ok(json!({
-        "kind": kind, "page": n, "pages": pages.iter().map(|x| [x.line, x.lines, x.offset, x.bytes]).collect::<Vec<_>>(),
-        "line": p.ix.line, "lines": p.ix.lines, "offset": p.ix.offset, "bytes": p.ix.bytes,
-        "total_bytes": d.total_bytes(), "total_lines": d.total_lines(),
-        "complete": d.complete, "live": d.live, "truncated": d.truncated,
-        "enc": "zstd+b64", "data": base64::engine::general_purpose::STANDARD.encode(z),
-        "line_map": p.map,
-    }))
+    let head = |data: String, map: &[(u64, u64)]| {
+        json!({
+            "kind": kind, "page": n, "pages": pages.iter().map(|x| [x.line, x.lines, x.offset, x.bytes]).collect::<Vec<_>>(),
+            "line": p.ix.line, "lines": p.ix.lines, "offset": p.ix.offset, "bytes": p.ix.bytes,
+            "total_bytes": d.total_bytes(), "total_lines": d.total_lines(),
+            "complete": d.complete, "live": d.live, "truncated": d.truncated,
+            "enc": "zstd+b64", "data": data,
+            "line_map": map,
+        })
+    };
+    // A page that compresses badly (or has a long line map) would pass the live reply's 4 MiB:
+    // a reader that can join parts (`parts_ok`) gets it in pieces, `part` of `parts`.
+    let estimate = z.len() / 3 * 4 + p.map.len() * 24 + pages.len() * 48 + 4096;
+    if estimate <= split || args.get("parts_ok").and_then(Json::as_bool) != Some(true) {
+        return Ok(head(base64::engine::general_purpose::STANDARD.encode(z), &p.map));
+    }
+    // Pieces of a fixed raw size (a growing last page keeps its earlier pieces as they were).
+    let pieces = split_lines(&p.text, (split / 2).max(1));
+    let k = (args.get("part").and_then(Json::as_u64).unwrap_or(0) as usize).min(pieces.len() - 1);
+    let (a, b, first) = pieces[k];
+    let last = pieces.get(k + 1).map_or(u64::MAX, |x| x.2);
+    let piece = zstd::bulk::compress(&p.text.as_bytes()[a..b], 3).map_err(|e| e.to_string())?;
+    let map: Vec<(u64, u64)> = p.map.iter().copied().filter(|(l, _)| *l >= p.ix.line + first && *l < p.ix.line.saturating_add(last)).collect();
+    let mut r = head(base64::engine::general_purpose::STANDARD.encode(piece), &map);
+    r["part"] = json!(k);
+    r["parts"] = json!(pieces.len());
+    Ok(r)
+}
+
+/// A live page reply past this (estimated, encoded) goes in parts to a reader that joins them.
+const PAGE_REPLY_SPLIT: usize = 3 << 20;
+
+/// `text` cut on line ends into pieces of about `want` bytes: (start byte, end byte, first line
+/// in the text, 0-based). Always at least one piece.
+pub(crate) fn split_lines(text: &str, want: usize) -> Vec<(usize, usize, u64)> {
+    let b = text.as_bytes();
+    let want = want.max(1);
+    let mut out = Vec::new();
+    let (mut a, mut line) = (0usize, 0u64);
+    while a < b.len() {
+        let mut e = (a + want).min(b.len());
+        // On to the end of that line (a piece holds whole lines; one long line is one piece).
+        while e < b.len() && b[e - 1] != b'\n' {
+            e += 1;
+        }
+        out.push((a, e, line));
+        line += b[a..e].iter().filter(|&&c| c == b'\n').count() as u64;
+        a = e;
+    }
+    if out.is_empty() {
+        out.push((0, 0, 0));
+    }
+    out
 }
 
 /// `envlog.search {run, kind, q, from?, limit?}`: lines holding `q`, about 64 MiB looked at per call.
@@ -199,7 +249,7 @@ pub(super) fn search_reply(id: &str, args: &Json) -> Result<Json, String> {
     let limit = args.get("limit").and_then(Json::as_u64).unwrap_or(200).clamp(1, 1000) as usize;
     let d = doc_of(id, kind, view_trace(args)).ok_or_else(|| format!("run not found: {id}"))?;
     let r = d.search(q, from, limit, 64 << 20)?;
-    Ok(json!({"hits": r.hits, "next": r.next, "scanned_bytes": r.scanned_bytes, "total_lines": d.total_lines(), "live": d.live}))
+    Ok(json!({"hits": r.hits, "next": r.next, "scanned_bytes": r.scanned_bytes, "skipped_bytes": r.skipped_bytes, "total_lines": d.total_lines(), "live": d.live}))
 }
 
 /// The old offset reads (`envlog.lua` / `text` / `json {offset}`) of a spilled run, so a

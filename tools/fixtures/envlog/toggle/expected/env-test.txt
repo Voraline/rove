@@ -31,15 +31,15 @@ Flags: env x1
 #27         10.363 ms  t1   L24        call Run Service (RunService):IsClient() -> true
 #28         10.461 ms  t1   L24        call print(true)
 #29         10.508 ms  t1   L27        read Instance.new = builtin Instance.new
-#30         10.510 ms  t1   L27        call Instance.new("Part") -> Workspace.EnvLoggerTest (Part)
-#31         10.928 ms  t1   L28        set Workspace.EnvLoggerTest (Part).Name = "EnvLoggerTest"
+#30         10.510 ms  t1   L27        call Instance.new("Part") -> (nil).Part (Part)
+#31         10.928 ms  t1   L28        set (nil).Part (Part).Name = "EnvLoggerTest"
 #32         11.078 ms  t1   L29        read Vector3.new = builtin Vector3.new
-#33         11.080 ms  t1   L29        set Workspace.EnvLoggerTest (Part).Size = Vector3(4, 4, 4)
+#33         11.080 ms  t1   L29        set (nil).EnvLoggerTest (Part).Size = Vector3(4, 4, 4)
 #34         11.887 ms  t1   L30        read Vector3.new = builtin Vector3.new
-#35         11.903 ms  t1   L30        set Workspace.EnvLoggerTest (Part).Position = Vector3(0, 10, 0)
-#36         12.388 ms  t1   L31        set Workspace.EnvLoggerTest (Part).Anchored = true
-#37         12.529 ms  t1   L32        set Workspace.EnvLoggerTest (Part).Transparency = 0.5
-#38         12.997 ms  t1   L33        set Workspace.EnvLoggerTest (Part).Parent = Workspace (Workspace)
+#35         11.903 ms  t1   L30        set (nil).EnvLoggerTest (Part).Position = Vector3(0, 10, 0)
+#36         12.388 ms  t1   L31        set (nil).EnvLoggerTest (Part).Anchored = true
+#37         12.529 ms  t1   L32        set (nil).EnvLoggerTest (Part).Transparency = 0.5
+#38         12.997 ms  t1   L33        set (nil).EnvLoggerTest (Part).Parent = Workspace (Workspace)
 #39         13.230 ms  t1   L36        read print = builtin print
 #40         13.234 ms  t1   L36        read Workspace.EnvLoggerTest (Part).Name = "EnvLoggerTest"
 #41         13.244 ms  t1   L36        call print("EnvLoggerTest")

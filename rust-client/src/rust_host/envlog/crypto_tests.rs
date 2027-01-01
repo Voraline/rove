@@ -242,3 +242,43 @@ print(h, enc85("Rove says hi!..."))
     assert!(c.findings.iter().any(|f| f.algorithm == "LCG (Numerical Recipes)"), "{text}");
     assert!(c.findings.iter().any(|f| f.algorithm == "unknown algorithm" && f.evidence.iter().any(|e| e.contains("scramble()"))), "{text}");
 }
+
+/// envteam2 #31: a line past 4,096 calls is saturated: its count, argument ranges and shift
+/// amounts stay exact, its last calls (and operand counts) are every 16th call's.
+#[test]
+fn c2b_a_saturated_line_keeps_exact_counts_and_samples_the_rest() {
+    let src = "local x = 0 for i = 1, 10003 do x = bit32.bxor(x, bit32.lrotate(i, i % 32)) end print(x)";
+    let (log, text) = run(src, json!({}));
+    let c = log.crypto.as_deref().expect("crypto report");
+    let rot = c.sites.iter().find(|s| s.name == "bit32.lrotate").expect("lrotate site");
+    assert_eq!(rot.n, 10003, "{text}");
+    assert_eq!(rot.shifts, (0..32).collect::<Vec<u8>>(), "every shift amount, also those of unsampled calls");
+    assert_eq!(rot.ranges[0], (1.0, 10003.0), "exact ranges");
+    let last = rot.ring.last().expect("ring");
+    assert_eq!(last.n, 10000, "the last sampled call (a multiple of 16)");
+    assert!(rot.ring.iter().all(|r| r.n <= 4096 || r.n % 16 == 0), "{:?}", rot.ring.iter().map(|r| r.n).collect::<Vec<_>>());
+    assert!(last.ret.is_some(), "{last:?}");
+    assert!(text.contains("past 4,096 calls a line's operands and last calls are every 16th call's"), "{text}");
+}
+
+/// envteam2 #31: a big string many kept calls share is scanned and hashed once per drain, and
+/// every call still shows it the same (head, length, sha256); a secret stays hidden in each.
+#[test]
+fn c2c_a_shared_big_string_reads_the_same_in_every_call() {
+    use crate::envlog::crypto::TVal;
+    let src = "local s = string.rep('abcdefgh', 4000) local n = 0 for i = 1, 20 do n = n + string.byte(s, i) + #string.sub(s, i, i + 3) end print(n)";
+    let (log, text) = run(src, json!({}));
+    let c = log.crypto.as_deref().expect("crypto report");
+    let big: Vec<&TVal> = c.calls.iter().filter_map(|k| k.args.first()).filter(|a| matches!(a, TVal::Str { len: 32000, .. })).collect();
+    assert!(big.len() >= 20, "{} calls with the string: {text}", big.len());
+    let TVal::Str { hex, sha256, redacted, .. } = big[0] else { unreachable!() };
+    assert!(!redacted);
+    assert_eq!(hex.len(), 512, "the 256-byte head");
+    assert_eq!(sha256.as_deref(), Some(crate::envlog::crypto::sha256_hex("abcdefgh".repeat(4000).as_bytes()).as_str()));
+    // The same head, length and hash in each (`full` may be cut once the run's kept bytes are used).
+    let key = |a: &TVal| match a {
+        TVal::Str { hex, len, sha256, id, redacted, .. } => (hex.clone(), *len, sha256.clone(), *id, *redacted),
+        _ => unreachable!(),
+    };
+    assert!(big.iter().all(|a| key(a) == key(big[0])), "every call shows the same value");
+}

@@ -167,10 +167,12 @@ fn cut_labels(g: &Graph) -> Cuts {
 }
 
 /// The run ends: rebuilds what it can. `names`: closure address -> name.
+/// `left`: what is left of the run's time limit; the reconstruction fits in it (at least
+/// `MIN_MS`), so a run never ends much past its limit.
 /// (algorithms, the note, deep's report lines, a hint: "deep" when a normal trace was cut where deep goes on)
 pub(crate) type Finished = (Vec<ReconAlg>, Option<String>, Vec<String>, Option<String>);
 
-pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(&[u8]) -> bool) -> Finished {
+pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(&[u8]) -> bool, left: Duration) -> Finished {
     let mut out = ReconOut { w: std::ptr::null(), n: 0, ops: 0, cut: 0, seen: 0, regions: 0, rcut: 0 };
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_take(state, &mut out));
@@ -183,7 +185,7 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
             let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_deep_stats(state, &mut ds));
             let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_free(state));
         }
-        return finish_spilled(sp, &out, ds, cnames, secret, mult);
+        return finish_spilled(sp, &out, ds, cnames, secret, mult, left);
     }
     if out.w.is_null() || out.n == 0 {
         unsafe {
@@ -192,7 +194,7 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
         return (Vec::new(), None, Vec::new(), None);
     }
     let t0 = Instant::now();
-    set_deadline(mult);
+    set_deadline(mult, left);
     let mut g = Graph::new(cnames);
     {
         // Read in place (a copy of the stream doubled the peak memory); freed right after.
@@ -222,14 +224,14 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
 /// strings, protos, the regions taken back (their records are dropped) and the windows; then each
 /// window is built as a graph of its own, rebuilt, and dropped before the next (the memory of one
 /// window, whatever the run traced).
-fn finish_spilled(mut sp: Box<spill::DeepSpill>, out: &ReconOut, ds: DeepOut, cnames: HashMap<u64, String>, secret: &dyn Fn(&[u8]) -> bool, mult: u64) -> Finished {
+fn finish_spilled(mut sp: Box<spill::DeepSpill>, out: &ReconOut, ds: DeepOut, cnames: HashMap<u64, String>, secret: &dyn Fn(&[u8]) -> bool, mult: u64, left: Duration) -> Finished {
     let t0 = Instant::now();
     sp.finish();
     let (lost, bytes, words) = {
         let s = sp.stats.lock().unwrap();
         (s.lost, s.bytes, s.words)
     };
-    set_deadline(mult);
+    set_deadline(mult, left);
     DROPPED.with(|d| d.set(0));
     LARGE.with(|d| d.borrow_mut().clear());
     CROSS.with(|c| *c.borrow_mut() = Some(Cross::default()));
@@ -407,8 +409,13 @@ fn build_note(cuts: &Cuts, out: &ReconOut, late: bool, t0: Instant, mult: u64) -
     let spilled = mult > 1 && SPILLED.with(|s| s.get());
     let deep = if mult > 1 { String::new() } else { " (rerun with trace \"deep\": 2.5x per call, loops folded, cut calls traced again)".to_string() };
     let mut parts: Vec<String> = Vec::new();
+    let squeezed = SQUEEZED.with(|q| q.get());
     if late {
-        parts.push(format!("its time ran out ({} ms; the run's other logging is complete): what is shown was rebuilt in time", t0.elapsed().as_millis()));
+        parts.push(format!(
+            "its time ran out ({} ms{}; the run's other logging is complete): what is shown was rebuilt in time",
+            t0.elapsed().as_millis(),
+            if squeezed { ", what was left of the run's time limit" } else { "" }
+        ));
     }
     // Functions whose own trace stopped (the rest of the run was still traced).
     let mut big: Vec<(String, u32, u64)> = Vec::new(); // (name, calls, most ops)
@@ -559,10 +566,24 @@ fn remaining() -> Duration {
         .clamp(Duration::from_millis(100), Duration::from_millis(1500))
 }
 
-fn set_deadline(mult: u64) {
+/// The least time the reconstruction gets when the run's limit is (nearly) used up.
+const MIN_MS: u64 = 300;
+
+/// Sets the deadline: ROVE_RECON_MS or the mode's default, within `left` of the run's time (at
+/// least MIN_MS). True when `left` made it shorter (the note says so: SQUEEZED).
+pub(super) fn set_deadline(mult: u64, left: Duration) -> bool {
     let dflt = if mult > 1 && SPILLED.with(|s| s.get()) { DEEP_MS } else { 2500 * mult };
-    let ms: u64 = std::env::var("ROVE_RECON_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(dflt);
+    let want: u64 = std::env::var("ROVE_RECON_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(dflt);
+    let cap = (left.as_millis() as u64).max(MIN_MS);
+    let ms = want.min(cap);
     DEADLINE.with(|d| d.set(Some(Instant::now() + Duration::from_millis(ms))));
+    SQUEEZED.with(|q| q.set(ms < want));
+    ms < want
+}
+
+thread_local! {
+    /// The last deadline was cut to what was left of the run's time limit.
+    static SQUEEZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct Cand {

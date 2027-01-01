@@ -2388,7 +2388,11 @@ impl<'a> Renderer<'a> {
                 if *uncaught {
                     s.push_str(&format!("!! error (uncaught, thread {} ended): {first}", e.tid));
                 } else {
-                    s.push_str(&format!("!! error: {first}"));
+                    match self.an.how.get(&e.tid) {
+                        Some(SpawnHow::CoroutineCreate) => s.push_str(&format!("!! error (thread {} ended; coroutine.resume returned it): {first}", e.tid)),
+                        Some(SpawnHow::CoroutineWrap) => s.push_str(&format!("!! error (thread {} ended; raised in the caller of the wrapped function): {first}", e.tid)),
+                        _ => s.push_str(&format!("!! error: {first}")),
+                    }
                 }
                 if let Some(l) = traceback_line {
                     s.push_str(&format!(" (at line {l})"));

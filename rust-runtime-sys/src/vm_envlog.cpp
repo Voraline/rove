@@ -1630,6 +1630,18 @@ static inline bool envlog_op_fast(RoveEnvlog* E, lua_State* L, RoveThread* t, co
         rec_namecall(E, L, t, pc, cl_proto(L), base, false);
         return true;
     }
+    case LOP_FASTCALL:
+    case LOP_FASTCALL1:
+    case LOP_FASTCALL2:
+    case LOP_FASTCALL2K:
+    case LOP_FASTCALL3:
+        // A builtin that is no event (everything but rawset/rawget/...):
+        // only the data trace looks at it (no record, so no E->cur).
+        if (t->redo || t->skip_pc || interesting_builtin(LUAU_INSN_A(insn)))
+            return false;
+        if (E->tap)
+            tap_fastcall(E, L, t, pc, cl_proto(L), base);
+        return true;
     case LOP_CALL:
     {
         if (t->redo || t->skip_pc)
@@ -2093,7 +2105,8 @@ extern "C" void rove_envlog_thread_end(lua_State* L, int status)
     {
         RovePending p = t->pending.back();
         t->pending.pop_back();
-        close_pending(E, L, t, p, status == 0 ? RES_NEVER : RES_ERRORED, nullptr);
+        // 2: closed by the script (coroutine.close / task.cancel): the calls it waited in never return.
+        close_pending(E, L, t, p, status == 0 || status == 2 ? RES_NEVER : RES_ERRORED, nullptr);
     }
     L->rovecalls &= ~ROVE_THREAD_ENVPENDING;
     RoveEnvRec* r = new_rec(E, L, REC_END, t->tid, nullptr);
@@ -2292,6 +2305,14 @@ extern "C" void rove_envlog_markpins(global_State* g, void (*mark)(global_State*
                     mark(g, gcvalue(&sv.args[i]));
         }
     }
+}
+
+// How many records the current flush window holds: the host notes a hierarchy
+// change against it (the log's paths are as they were at each record).
+extern "C" size_t rove_envlog_nrecs(lua_State* L)
+{
+    RoveEnvlog* E = L->global->rovepins;
+    return E ? E->recs.size() : 0;
 }
 
 // Test seam: bytes the VM has allocated (H18: the hook allocates nothing).

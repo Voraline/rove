@@ -1856,6 +1856,10 @@ int rove_coclose(lua_State* L) {
         // The VM's close resets such a thread before anything else runs.
         void (*const ended)(lua_State*, int) = rove_thread_ended.load(std::memory_order_relaxed);
         if ((status == LUA_COFIN || status == LUA_COERR || status == LUA_COSUS) && ended) ended(co, 1);
+        // The env logger: a suspended logged thread closed by the script (task.cancel closes
+        // through here too) ends killed; its waiting calls never return (not "still waiting").
+        if (status == LUA_COSUS && LUAU_UNLIKELY(co->rovecalls & ROVE_THREAD_ENVLOG))
+            rove_envlog_thread_end(co, 2);
     }
     return vm_coclose.load(std::memory_order_relaxed)(L);
 }

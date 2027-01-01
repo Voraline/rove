@@ -29,6 +29,10 @@ mod identity_tests;
 mod crypto_tests;
 #[cfg(test)]
 mod toggle_tests;
+#[cfg(test)]
+mod honesty_tests;
+#[cfg(test)]
+mod perf_tests;
 
 use crate::envlog::{builder::EnvLogBuilder, model::*, redact::SecretMatcher};
 use mlua::{Function, Lua, Table, Thread, Value};
@@ -202,6 +206,9 @@ pub(crate) enum Annotation {
     Api(ApiDetail),
     /// Response facts of an HTTP call (async: from the network pump).
     HttpResult { status: Option<u16>, resp_headers: Vec<String>, resp_len: u64, resp_sha256: String },
+    /// A real request got no answer: `refused` = the sandbox's public-only
+    /// guard stopped it before anything was sent; else the HttpError name.
+    HttpFailed { refused: bool, error: String },
     /// A loaded chunk (loadstring, loadfile): its id, origin and size.
     Load { chunk: u32, origin: CodeOrigin, size: u64, sha256: String, ok: bool, error: Option<String> },
     Flag(Flag),
@@ -257,6 +264,10 @@ pub(crate) struct Run {
     pub workspace: Option<super::source_helpers::WorkspaceOverlay>,
     /// Simulated input after idle (sandbox).
     pub sim: simulate::SimState,
+    /// Parents / names before the script changed them since the last flush
+    /// (`note_hierarchy`), and how many were noted this flush.
+    pub hier: HashMap<String, Vec<HierNote>>,
+    pub hier_notes: usize,
 }
 
 /// A name-map entry.
@@ -264,6 +275,38 @@ pub(crate) struct Run {
 pub(crate) struct Name {
     pub name: String,
     pub executor: bool,
+}
+
+/// An instance's parent and name just before the script changed one of them
+/// (`note_hierarchy`), `at` = how many records the VM held then.
+#[derive(Clone, Debug)]
+pub(crate) struct HierNote {
+    pub at: usize,
+    pub parent: Option<String>,
+    pub name: String,
+}
+
+/// Before a script's Parent / Name write or a Destroy's unparenting: what the
+/// instance's parent and name were, so the log shows each event's path as it
+/// was then (flush runs once a frame, after the change). Only while a run is
+/// active; bounded per flush.
+pub(crate) fn note_hierarchy(lua: &Lua, world: &super::world::World, id: &str) {
+    if !ACTIVE.with(|a| a.get()) {
+        return;
+    }
+    let vm = vm_key(lua);
+    RUN.with(|r| {
+        let Ok(mut r) = r.try_borrow_mut() else { return };
+        let Some(run) = r.as_mut().filter(|run| run.vm == vm) else { return };
+        if run.hier_notes >= 50_000 {
+            return;
+        }
+        let at = unsafe { raw::rove_envlog_nrecs(lua.current_state_ptr()) };
+        run.hier_notes += 1;
+        let parent = world.nodes.parent_str(id).flatten().map(|p| p.into_owned());
+        let name = world.nodes.header_name(id).map(|n| n.into_owned()).unwrap_or_default();
+        run.hier.entry(id.to_owned()).or_default().push(HierNote { at, parent, name });
+    });
 }
 
 /// The VM's identity: its callback table (one per VM, shared by its threads).
@@ -301,6 +344,19 @@ pub(crate) fn traced_raw(state: *mut mlua::ffi::lua_State) -> bool {
     }
     // rovecalls sits right after `singlestep` (lstate.h): use the C side.
     unsafe { raw::rove_envlog_tid(state) != 0 }
+}
+
+/// task.cancel on a suspended logged thread (it closes through the
+/// original coroutine.close, not the wrapper that reports it): the thread
+/// ends killed and the calls it waited in never return.
+pub(crate) fn thread_cancelled(lua: &Lua, thread: &Thread) {
+    let state = thread.to_pointer() as *mut mlua::ffi::lua_State;
+    if !traced_raw(state) || thread.status() != mlua::thread::ThreadStatus::Resumable {
+        return;
+    }
+    unsafe {
+        let _ = lua.exec_raw::<()>((), |_| raw::rove_envlog_thread_end(state, 2));
+    }
 }
 
 /// Whether the code calling into Rust right now (inside a callback, the
@@ -416,6 +472,11 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
     if !matches!(opts.trace.as_str(), "off" | "normal" | "deep") {
         opts.trace = "normal".into();
     }
+    // No data trace, no reconstruction: what it rebuilds is reported in the crypto section, which
+    // a run without the data trace does not have (its trace cost the run for nothing, envteam2 #31).
+    if opts.trace == "off" {
+        opts.recon = "off".into();
+    }
     // The prelude's keys (Execute's prelude, instances.rs), set as it does:
     // in getgenv(), falling back to _G, before the run starts.
     // (The genv the VM was built with: no Luau call a script could hook.)
@@ -503,6 +564,8 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
         hidden_frames: HashSet::new(),
         workspace: None,
         sim: simulate::SimState::default(),
+        hier: HashMap::new(),
+        hier_notes: 0,
     };
     run.flush.source = Some(source.to_owned());
     run.flush.literal_text = crate::envlog::insights::revealed::source_literals(source).join("\0");
@@ -1432,6 +1495,17 @@ pub(crate) fn fake_result(id: u64) -> Option<Json> {
     Some(FAKE_JOBS.with(|j| j.borrow_mut().remove(&id)).unwrap_or_else(|| json!({"error":"sandbox job gone"})))
 }
 
+/// A real request's result that is a failure: (refused by the sandbox's public-only guard
+/// before anything was sent, what the script saw).
+pub(super) fn http_failure(result: &Json) -> Option<(bool, String)> {
+    let err = result.get("error").and_then(Json::as_str)?;
+    // network::keep_public's refusal (local, private, the runner's own address; redirects
+    // too): nothing left the machine.
+    let refused = err.contains("env log sandbox");
+    let error = result.get("HttpError").and_then(Json::as_str).map_or_else(|| "no answer".to_owned(), |e| format!("HttpError: {e}"));
+    Some((refused, error))
+}
+
 /// A real job's result came back (network pump): attribute it.
 pub(crate) fn network_result(id: u64, result: &Json) {
     if !ACTIVE.with(Cell::get) {
@@ -1456,6 +1530,14 @@ pub(crate) fn network_result(id: u64, result: &Json) {
         }
     }
     let Some((tid, token)) = job else { return };
+    if let Some((refused, error)) = http_failure(result) {
+        ANNOTATIONS.with(|a| {
+            if let Ok(mut a) = a.try_borrow_mut() {
+                a.push((token, tid, Annotation::HttpFailed { refused, error }));
+            }
+        });
+        return;
+    }
     let resp_headers = result.get("Headers").and_then(Json::as_object).map(|h| h.keys().cloned().collect()).unwrap_or_default();
     let status = result.get("StatusCode").and_then(Json::as_u64).map(|s| s as u16);
     ANNOTATIONS.with(|a| {

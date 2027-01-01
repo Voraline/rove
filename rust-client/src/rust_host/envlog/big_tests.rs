@@ -278,3 +278,38 @@ fn trace_off_reads_of_a_spilled_run() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A page reply past the live reply's size goes in parts to a reader that asks for them
+/// (`parts_ok`): the parts join to the page, each with the line map of its own lines.
+#[test]
+fn a_page_too_big_for_one_reply_goes_in_parts() {
+    assert_eq!(super::big::split_lines("", 3), vec![(0, 0, 0)]);
+    assert_eq!(super::big::split_lines("a\nbb\nccc\n", 2), vec![(0, 2, 0), (2, 5, 1), (5, 9, 2)]);
+    assert_eq!(super::big::split_lines("a\nbb\nccc\n", 5), vec![(0, 5, 0), (5, 9, 2)]);
+    assert_eq!(super::big::split_lines("one long line", 4), vec![(0, 13, 0)]);
+    let mut s = session();
+    let dir = dir_of("parts");
+    let id = start(&mut s, &many_calls(300, 4, "PT"), json!({"spill": {"dir": dir.to_string_lossy()}}));
+    run_until(&mut s, &id, 1_200);
+    let lua = s.test_lua().unwrap();
+    super::stop(lua, "stopped");
+    let whole = super::big::page_reply(&id, "lua_page", &json!({"run": id, "parts_ok": true})).unwrap();
+    assert!(whole.get("parts").is_none(), "a small page is one reply");
+    let old = super::big::page_reply_split(&id, "lua_page", &json!({"run": id}), 1000).unwrap();
+    assert!(old.get("parts").is_none(), "a reader that can't join parts gets the page whole");
+    let first = super::big::page_reply_split(&id, "lua_page", &json!({"run": id, "parts_ok": true}), 1000).unwrap();
+    let n = first["parts"].as_u64().unwrap();
+    assert!(n >= 2, "{first}");
+    let mut text = String::new();
+    let mut map: Vec<Json> = Vec::new();
+    for k in 0..n {
+        let r = super::big::page_reply_split(&id, "lua_page", &json!({"run": id, "parts_ok": true, "part": k}), 1000).unwrap();
+        assert_eq!(r["part"], k);
+        assert_eq!(r["bytes"], whole["bytes"]);
+        text.push_str(&page_text(&r));
+        map.extend(r["line_map"].as_array().unwrap().iter().cloned());
+    }
+    assert_eq!(text, page_text(&whole));
+    assert_eq!(Json::from(map), whole["line_map"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

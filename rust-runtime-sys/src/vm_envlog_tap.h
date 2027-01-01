@@ -40,6 +40,7 @@ enum RoveTapStatus : uint8_t
     TS_NEVER = 5,
 };
 
+#define TS_UNUSED 0x100u // flag on a result status: the script did not keep the results
 #define TAP_F_NAMECALL 1
 #define TAP_F_FAST 2
 #define TAP_F_SAMPLE 4 // kept past the budget (a sample)
@@ -786,6 +787,35 @@ static uint32_t tap_site(RoveEnvlog* E, RoveTap* T, lua_State* L, const Instruct
     }
 }
 
+// A line past this many calls is saturated: its ranges and shift amounts stay exact, the costly
+// rest (the operand counts, the computed result, the ring of last calls) looks at every
+// kTapSatEvery-th call only. A cipher's inner loop makes millions of light calls; this is most of
+// the data trace's cost there (envteam2 #31).
+static const uint64_t kTapSat = 4096;
+static const uint64_t kTapSatEvery = 16;
+
+static inline bool tap_saturated(const RoveTapSite& s)
+{
+    return s.n > kTapSat && (s.n & (kTapSatEvery - 1)) != 0;
+}
+
+// The exact part of a light call's stats: argument ranges, shift amounts.
+static inline void tap_ranges(RoveTapSite& s, const TValue* const* a, int n)
+{
+    for (int i = 0; i < n && i < 3; i++)
+    {
+        if (!ttisnumber(a[i]))
+            continue;
+        double v = nvalue(a[i]);
+        if (v < s.amin[i])
+            s.amin[i] = v;
+        if (v > s.amax[i])
+            s.amax[i] = v;
+    }
+    if (tap_is_shift(s.op) && n >= 2 && ttisnumber(a[1]))
+        s.shifts |= 1u << (tap_u32(nvalue(a[1])) & 31);
+}
+
 // Per-site stats of a light call past or under its budget.
 static inline void tap_stats(RoveTapSite& s, const TValue* const* a, int n)
 {
@@ -1086,6 +1116,8 @@ static void tap_close(RoveEnvlog* E, lua_State* L, RoveThread* t, const RovePend
     RoveTapRes r;
     r.id = id;
     r.status = status == RES_OK ? TS_OK : status == RES_ERRORED ? TS_ERRORED : status == RES_DROP ? TS_DROP : status == RES_NEVER ? TS_NEVER : TS_LOST;
+    if (status == RES_OK && p.nres == 0)
+        r.status |= TS_UNUSED; // a statement call: its results were dropped before the tap could read them
     r.r0 = uint32_t(T->items.size());
     r.nr = 0;
     r.p0 = 0;
@@ -1152,11 +1184,16 @@ static uint32_t tap_light(RoveEnvlog* E, lua_State* L, RoveThread* t, const Inst
     }
     RoveTapSite& s = T->sites[id];
     s.n++;
-    tap_stats(s, a, n);
     if (op && (tap_is_buf_write(op) || op == TOP_BUF_TOSTRING))
         tap_buf_call(E, T, id, op, a, n);
     bool full = s.full < T->cfg.light_site && T->light_rows < T->cfg.light_total;
     bool sample = !full && (s.n & (s.n - 1)) == 0 && T->samples < T->cfg.light_total / 4 + 256;
+    if (!full && !sample && tap_saturated(s))
+    {
+        tap_ranges(s, a, n);
+        return id;
+    }
+    tap_stats(s, a, n);
     if (!full && !sample)
     {
         double r = 0;
