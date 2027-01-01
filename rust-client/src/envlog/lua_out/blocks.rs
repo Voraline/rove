@@ -1111,6 +1111,16 @@ impl<'a> Renderer<'a> {
                 }
                 Expr::p(c_stub(n))
             }
+            // A game function the script hooks: the stub its later calls
+            // (`Callee::GameFunc`, no value) are written with, bound here,
+            // so replaying those calls runs the hook (owner's OB test: the
+            // hook hooked one stub and the call made another; OB_31 lost).
+            Value::Func { kind: FuncKind::Game { script }, name, line, .. } if matches!(self.cur_callee.as_deref(), Some("hookfunction" | "replaceclosure" | "hookfunc")) => {
+                let key = VKey::Hash(instance::hash_str(b'g', &format!("{name:?}\u{0}{script:?}\u{0}{line}")));
+                let hint = name.as_deref().map(sanitize).filter(|s| !s.is_empty()).unwrap_or_else(|| "gameFunction".into());
+                let what = format!("game function {}{}", name.as_deref().unwrap_or("?"), script.as_deref().map(|s| format!(" from {s}:{line}")).unwrap_or_default());
+                Expr::p(self.stub_callee(key, &hint, &what, seq))
+            }
             Value::Func { vid, kind, name, line, params, vararg } => {
                 let (keys, _) = self.keys_of(v);
                 let multi = self.an.func_multi.contains(vid);

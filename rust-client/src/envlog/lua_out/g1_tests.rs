@@ -439,3 +439,22 @@ fn simulated_input_handler_runs_get_a_run_counter() {
     let t = &out.text;
     assert!(t.contains("R.runs_"), "{t}");
 }
+
+/// Owner's OB test (OB_31): a game function the script hooks and then calls
+/// (the call has no value, only name/script/line) is one stub: the hook
+/// hooks it and the call calls it, so replaying the call runs the hook.
+#[test]
+fn a_hooked_game_function_and_its_call_are_one_stub() {
+    let mut b = B::new("hookgame.lua");
+    let target = Value::Func { vid: 50, kind: FuncKind::Game { script: Some("=LocalScript".into()) }, name: Some("x".into()), line: 3, params: vec![], vararg: true };
+    let repl = func(51, Some("x"), 3, &[]);
+    b.ev(1, 2, call(exec("hookfunction"), None, vec![target, repl], Some(vec![func(52, Some("x"), 3, &[])])));
+    b.ev(1, 4, call(Callee::GameFunc { name: Some("x".into()), script: Some("=LocalScript".into()), line: 3 }, None, vec![], Some(vec![s("unlocked")])));
+    let e = b.ev(1, 3, call(builtin("print"), None, vec![s("OB_31 inside hook, was"), s("locked")], None));
+    e.caller.closure = Some(51);
+    e.caller.hook = Some(51);
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("hookfunction(x, function("), "{t}");
+    assert!(t.lines().any(|l| l.starts_with("x()")), "{t}");
+}
