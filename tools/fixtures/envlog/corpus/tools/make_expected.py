@@ -560,6 +560,10 @@ e("s121-g2-hook-script-fn", "surface", "hooks",
   "E2 #6: hookfunction on the script's own function: the hooked function stays the script's function (its stub says script function target), never 'game function'.",
   flags=["hook"], output_contains=["G2S_01 hookfn 200 2"],
   lua_contains=["script function target"], lua_not_contains=["game function"])
+e("s122-g2-deferred-disconnect", "surface", "signals",
+  "E2 #4: a deferred handler whose connection was disconnected before its turn never ran: 'the handler never ran', not 'ran once'.",
+  output_contains=["G2D_01 fired 0"], output_not_contains=["G2D_XX"],
+  lua_contains=["the handler never ran: its connection was disconnected before its deferred call"], lua_not_contains=["the handler ran once"])
 S["r03-cookie-stealer"]["lua_contains"] = list(S["r03-cookie-stealer"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your cookie (base64) to webhook.site."]
 S["r02-webhook-logger"]["lua_contains"] = list(S["r02-webhook-logger"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your hardware id, your name"]
 

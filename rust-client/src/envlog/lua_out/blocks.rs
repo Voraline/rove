@@ -2355,8 +2355,14 @@ impl<'a> Renderer<'a> {
                             .count() as u32;
                     }
                 }
+                // Disconnected later (a deferred handler then never runs).
+                let disconnected = runs == 0
+                    && self.log.events.iter().any(|x| {
+                        x.seq > e.seq && matches!((&x.kind, conn), (EventKind::Call { callee: Callee::Method { method, .. }, self_: Some(Value::Conn { vid: a }), .. }, Value::Conn { vid: b }) if method == "Disconnect" && a == b)
+                    });
                 if !has_body {
                     extra.push(match runs {
+                        0 if disconnected => "the handler never ran: its connection was disconnected before its deferred call".to_string(),
                         0 => "handler never ran".to_string(),
                         1 => "the handler ran once, with no logged calls".to_string(),
                         n => format!("the handler ran {n} times, with no logged calls"),

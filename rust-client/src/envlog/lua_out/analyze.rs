@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use crate::envlog::model::{Callee, EnvLog, Event, EventKind, SpawnHow, Value, Vid};
+use crate::envlog::model::{Callee, EnvLog, Event, EventKind, SpawnHow, ThreadResult, Value, Vid};
 
 /// Functions whose Call is the same act as the Spawn event next to it.
 pub const SPAWN_FUNCS: &[&str] = &[
@@ -301,12 +301,17 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     let mut a = Analysis { root_tid: 1, ..Default::default() };
     let events = &log.events;
 
+    // A callback thread with no event that never ended never started: a
+    // deferred handler whose connection was disconnected before its turn
+    // (Rove makes the thread at Fire time). It is not a run.
+    let busy: HashSet<u32> = events.iter().map(|e| e.tid).collect();
     for t in &log.threads {
         a.how.insert(t.tid, t.how);
         if t.how == SpawnHow::Root {
             a.root_tid = t.tid;
         }
-        if let Some(v) = func_vid(&t.func) {
+        let never_started = t.how == SpawnHow::Callback && matches!(t.ended, Some(ThreadResult::StillRunning)) && !busy.contains(&t.tid);
+        if let Some(v) = func_vid(&t.func).filter(|_| !never_started) {
             *a.func_runs.entry(v).or_default() += 1;
         }
         if let Some(label) = &t.simulated {

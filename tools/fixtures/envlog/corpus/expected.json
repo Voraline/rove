@@ -2140,6 +2140,26 @@
     "^-- algorithm: (?!unknown)"
    ]
   },
+  "s122-g2-deferred-disconnect": {
+   "output_contains": [
+    "G2D_01 fired 0"
+   ],
+   "output_not_contains": [
+    "G2D_XX"
+   ],
+   "lua_contains": [
+    "the handler never ran: its connection was disconnected before its deferred call"
+   ],
+   "lua_not_contains": [
+    "the handler ran once"
+   ],
+   "kind": "surface",
+   "group": "signals",
+   "notes": "E2 #4: a deferred handler whose connection was disconnected before its turn never ran: 'the handler never ran', not 'ran once'.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
   "s13-crypt-encoding": {
    "flags": [],
    "flags_exact": true,
