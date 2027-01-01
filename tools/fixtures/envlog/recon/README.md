@@ -35,3 +35,9 @@ variants `pvmify` / `pmedium` hold what trace deep's reconstruction reaches on t
 ROVE_RECON_EXTRA='{"trace":"deep"}' ROVE_RECON_MS=60000): 17 of 26 rebuild a verified function (the plain
 form's algorithm named in 7). A normal trace rebuilds 2-4 of them (descend-on-reject and the vmflow retry are
 deep only).
+`r16-chacha20`, `r17-sha256-hmac`, `r18-md5`, `r19-crc32`, `r20-xxtea` (G3, 1 Jan): envcrypto's c04 c05 c06 c07 c09 in the
+plain, one line and vm forms. Each is named (ChaCha20 by its "expand 32-byte k" words or its quarter round, SHA-256 by K /
+the initial hash, HMAC by its pads or the nested hash call, MD5 by its sine table, CRC-32 by the reflected polynomial or
+its table, XXTEA by the delta with its MX shifts). What is verified generalises (gencheck.py); a block whose loop over
+the data is written out (SHA-256/MD5 over one recorded block, XXTEA's rounds, ChaCha20's blocks, CRC-32's per-byte
+index table) is partial. expected.json `verified_fns` / `partial_fns` pin that per block.

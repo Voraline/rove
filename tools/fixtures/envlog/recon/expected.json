@@ -448,5 +448,110 @@
         "also": [
             "a call ran past the 1,000,000 ops one call may trace"
         ]
-    }
+    },
+    "r16-chacha20": {
+        "variants": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "verify": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "verified_fns": [
+            "le32"
+        ],
+        "partial_fns": [
+            "chacha20"
+        ],
+        "alg": [
+            "ChaCha20",
+            "0x61707865"
+        ]
+    },
+    "r17-sha256-hmac": {
+        "variants": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "verify": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "verified_fns": [
+            "preprocess"
+        ],
+        "partial_fns": [
+            "sha256",
+            "hmac"
+        ],
+        "alg": [
+            "SHA-256",
+            "HMAC"
+        ]
+    },
+    "r18-md5": {
+        "variants": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "no_verify": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "alg": [
+            "MD5",
+            "0xd76aa478"
+        ]
+    },
+    "r19-crc32": {
+        "variants": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "no_verify": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "alg": [
+            "CRC-32",
+            "0xEDB88320"
+        ]
+    },
+    "r20-xxtea": {
+        "variants": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "verify": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "verified_fns": [
+            "toWords",
+            "fromWords"
+        ],
+        "partial_fns": [
+            "encrypt"
+        ],
+        "alg": [
+            "XXTEA",
+            "0x9E3779B9"
+        ],
+        "absent": [
+            "algorithm: TEA,",
+            "algorithm: XTEA"
+        ]
+    },
+    "_doc_g3": "G3 (1 Jan 2027): verified_fns / partial_fns per block name (check.py). r16-r20 from envcrypto tests c04 c05 c06 c07 c09 (plain, oneline, vm forms): named; a block whose loop over the data is written out (or reads a per-iteration K table) is partial, not verified, so every verified block generalises (gen/gencheck.py)."
 }

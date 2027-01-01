@@ -84,11 +84,19 @@ SPEC.update({
     "substitute": (1, S('"abc"', '"\\0\\255\\128 hello"', '""', 'string.rep("q", 50)'))}},
 })
 
-# G3 (1 Jan): the base64 bit helpers (gsub callbacks, so the original's code is written out here).
+# G3 (1 Jan): the base64 bit helpers (gsub callbacks, so the original's code is written out here) and
+# the widened set (ChaCha20, SHA-256/HMAC, MD5, CRC-32, XXTEA).
 _B8 = 'function(c) local r, b = "", string.byte(c) for i = 8, 1, -1 do r = r .. (b % 2 ^ i - b % 2 ^ (i - 1) > 0 and "1" or "0") end return r end'
 _B6 = 'function(x) if x == "=" then return "" end local r, f = "", (ALPHA:find(x, 1, true) - 1) for i = 6, 1, -1 do r = r .. (f % 2 ^ i - f % 2 ^ (i - 1) > 0 and "1" or "0") end return r end'
 SPEC.update({
  "r07-custom-b64": {"fns": {"bits8": (1, _B8, S('"A"', '"\\0"', '"\\255"', '"z"')), "bits6": (1, _B6, S('"a"', '"="', '"-"', '"Z"', '"9"'))}},
+ "r16-chacha20": {"fns": {"le32": (2, S('"abcdefgh", 1', '"abcdefgh", 5', '"\\255\\255\\255\\255", 1'))}},
+ "r17-sha256-hmac": {"fns": {"sha256": (1, S('""', '"hello"', 'string.rep("a", 100)')), "preprocess": (1, S('""', '"abc"', 'string.rep("x", 70)')),
+                             "hmac": (2, S('"k", "m"', 'string.rep("K", 80), "message"'))}},
+ "r18-md5": {"fns": {"md5": (1, S('""', '"a"', 'string.rep("b", 100)'))}},
+ "r19-crc32": {"fns": {"crc32": (1, S('""', '"a"', '"hello world"', 'string.rep("\\255", 40)'))}},
+ "r20-xxtea": {"fns": {"encrypt": (2, S('{1, 2}, {1, 2, 3, 4}', '{0xFFFFFFFF, 0, 5}, {9, 8, 7, 6}', '{7, 7, 7, 7, 7}, {0, 0, 0, 0}')),
+                       "toWords": (1, S('"abcdefgh"', '"xyz"')), "fromWords": (1, S('{1, 2}', '{4294967295}'))}},
 })
 
 _D = "function(t) local o = {} for i = 1, #t do o[i] = string.char(bit32.bxor(t[i], (90 + i - 1) % 256)) end return table.concat(o) end"
