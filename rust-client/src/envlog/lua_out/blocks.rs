@@ -2556,6 +2556,23 @@ impl<'a> Renderer<'a> {
             self.emit(p);
         }
         let defs = std::mem::take(&mut self.stmt_defs);
+        // Made by the call of a chunk the .lua has whole just above: that
+        // call makes it again on replay, so it is listed as a comment (a
+        // statement that binds a name or carries a body stays).
+        if let (Mode::Print, Some(st)) = (self.mode, st.as_mut()) {
+            if idx.is_some_and(|i| self.an.chunk_made.contains(&i))
+                && st.bodies.is_empty()
+                && !st.code.is_empty()
+                && !st.code.starts_with("local ")
+                && !st.code.starts_with("R.")
+                && !st.code.contains('\n')
+            {
+                let code = std::mem::take(&mut st.code);
+                let what = "made by the chunk call above, which runs it on replay";
+                st.comment = if st.comment.is_empty() { format!("{code} -- {what}") } else { format!("{code} -- {}; {what}", st.comment.trim_start_matches("-- ")) };
+                st.simple = false;
+            }
+        }
         if let Some(st) = st {
             // A use recorded while this statement's bodies are written is a
             // use inside them.

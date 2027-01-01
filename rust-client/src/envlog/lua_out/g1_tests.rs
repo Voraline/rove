@@ -127,4 +127,45 @@ fn engine_fired_handler_runs_get_no_counter() {
     assert!(!t.contains("R.runs_"), "{t}");
 }
 
+/// E2 #8: what a loaded chunk did, when the .lua has its source as the
+/// string itself, is listed as comments under the chunk's call (replaying
+/// the call makes those calls; they used to run twice).
+#[test]
+fn a_literal_chunks_calls_are_not_replayed_twice() {
+    let mut b = B::new("chunk.lua");
+    let root = Value::Func { vid: 47, kind: FuncKind::LoadedChunk { chunk: 1 }, name: None, line: 1, params: vec![], vararg: true };
+    let src = "local a = ... ; print('QA_11b inner', a); return a * 2";
+    b.ev(1, 2, call(exec("loadstring"), None, vec![s(src)], Some(vec![root.clone()])));
+    b.ev(1, 2, EventKind::Load { chunk: 1, origin: CodeOrigin::Literal { text: None }, size: src.len() as u64, sha256: "187759ba3a1c".into(), ok: true, error: None });
+    b.ev(1, 3, call(Callee::ScriptFunc { vid: 47, name: None, line: 1 }, None, vec![n(21.0)], Some(vec![n(42.0)])));
+    let e = b.ev(1, 1, call(builtin("print"), None, vec![s("QA_11b inner"), n(21.0)], None));
+    e.caller.chunk = 1;
+    e.caller.closure = Some(47);
+    b.ev(1, 3, call(builtin("print"), None, vec![s("QA_11c"), n(42.0)], None));
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    let live: Vec<&str> = t.lines().filter(|l| !l.trim_start().starts_with("--")).collect();
+    assert_eq!(live.iter().filter(|l| l.contains("QA_11b inner")).count(), 1, "{t}");
+    assert!(t.contains("-- print(\"QA_11b inner\", 21) -- chunk 1 L1; made by the chunk call above"), "{t}");
+    assert!(live.iter().any(|l| l.starts_with("print(\"QA_11c\", 42)")), "{t}");
+}
+
+/// A chunk whose source the .lua only has as size + sha256 (built at run
+/// time) replays as a function that does nothing: its calls stay live.
+#[test]
+fn a_built_chunks_calls_stay_live() {
+    let mut b = B::new("built.lua");
+    let root = Value::Func { vid: 48, kind: FuncKind::LoadedChunk { chunk: 1 }, name: None, line: 1, params: vec![], vararg: true };
+    let code = Value::Code { size: 21, sha256: "0ad9cb097525".into(), origin: CodeOrigin::Built };
+    b.ev(1, 2, call(exec("loadstring"), None, vec![code], Some(vec![root])));
+    b.ev(1, 2, EventKind::Load { chunk: 1, origin: CodeOrigin::Built, size: 21, sha256: "0ad9cb097525".into(), ok: true, error: None });
+    b.ev(1, 3, call(Callee::ScriptFunc { vid: 48, name: None, line: 1 }, None, vec![], Some(vec![])));
+    let e = b.ev(1, 1, call(builtin("print"), None, vec![s("QA_05 concat")], None));
+    e.caller.chunk = 1;
+    e.caller.closure = Some(48);
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.lines().any(|l| l.starts_with("print(\"QA_05 concat\")")), "{t}");
+    assert!(t.contains("or function() end"), "{t}");
+}
 

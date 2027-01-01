@@ -113,6 +113,10 @@ pub struct Analysis {
     pub plumbing: HashSet<usize>,
     /// Functions loadstring / load returned (a loaded chunk's own function).
     pub chunk_roots: HashSet<Vid>,
+    /// Events a call of a loaded chunk made whose source the .lua has as
+    /// the string itself (`loadstring("print(1)")`): replaying that call runs
+    /// them, so they are listed as comments, not made a second time (E2 #8).
+    pub chunk_made: HashSet<usize>,
     pub plumbing_counts: Vec<(&'static str, u64)>,
     /// Func vid -> the seq of the last event that holds it.
     pub func_last_use: HashMap<Vid, u64>,
@@ -616,6 +620,7 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     // A loaded chunk's own function (what loadstring returned) is shown by
     // name and its code at the top level after the call that ran it
     // (`pcall(chunk)` as `chunk()`), never as a function literal's body.
+    a.chunk_made = chunk_made(log);
     a.chunk_roots = events
         .iter()
         .filter_map(|e| match &e.kind {
@@ -1593,4 +1598,75 @@ fn hook_runs_seen(log: &EnvLog, out: &mut HashMap<Vid, Option<bool>>) {
         };
         out.entry(vid).or_insert(ran);
     }
+}
+
+/// The events made by calls of chunks whose source the .lua writes as the
+/// string itself (a whole, plain loadstring argument): the run of events on
+/// the call's thread right after `chunk(...)` (or `pcall(chunk, ...)`) that
+/// are in that chunk or in a chunk it loaded.
+fn chunk_made(log: &EnvLog) -> HashSet<usize> {
+    use crate::envlog::model::FuncKind;
+    let events = &log.events;
+    let mut out = HashSet::new();
+    // chunk -> the chunk that loaded it; real: chunks the .lua writes whole.
+    let mut loaded_in: HashMap<u32, u32> = HashMap::new();
+    let mut real: HashSet<u32> = HashSet::new();
+    let mut root_of: HashMap<Vid, u32> = HashMap::new();
+    let mut last_on: HashMap<u32, usize> = HashMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if let EventKind::Load { chunk, ok: true, .. } = &e.kind {
+            loaded_in.insert(*chunk, e.caller.chunk);
+            if let Some(EventKind::Call { callee, args, ret, .. }) = last_on.get(&e.tid).map(|&j| &events[j].kind) {
+                if canonical_name(callee).is_some_and(|n| matches!(n, "loadstring" | "load")) {
+                    if matches!(args.first(), Some(Value::Str { cut: false, redacted: None, taint: None, .. })) {
+                        real.insert(*chunk);
+                    }
+                    if let Some(Value::Func { vid, kind: FuncKind::LoadedChunk { .. }, .. }) = ret.as_deref().and_then(|r| r.first()) {
+                        root_of.insert(*vid, *chunk);
+                    }
+                }
+            }
+        }
+        last_on.insert(e.tid, i);
+    }
+    if real.is_empty() {
+        return out;
+    }
+    // Whether chunk `c` is `n` or was loaded (at any depth) inside it.
+    let in_family = |mut c: u32, n: u32| -> bool {
+        for _ in 0..64 {
+            if c == n {
+                return true;
+            }
+            match loaded_in.get(&c) {
+                Some(&p) if p != c => c = p,
+                _ => return false,
+            }
+        }
+        false
+    };
+    // Per thread: the open chunk call (chunk id, the caller's chunk).
+    let mut open: HashMap<u32, (u32, u32)> = HashMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if let Some(&(n, from)) = open.get(&e.tid) {
+            if e.caller.chunk != from && in_family(e.caller.chunk, n) {
+                out.insert(i);
+                continue;
+            }
+            open.remove(&e.tid);
+        }
+        if let EventKind::Call { callee, args, .. } = &e.kind {
+            let root = match callee {
+                Callee::ScriptFunc { vid, .. } | Callee::Unknown { vid } => Some(*vid),
+                _ if canonical_name(callee).is_some_and(|n| matches!(n, "pcall" | "ypcall" | "xpcall")) => args.first().and_then(func_vid),
+                _ => None,
+            };
+            if let Some(n) = root.and_then(|v| root_of.get(&v)).filter(|n| real.contains(n)) {
+                if *n != e.caller.chunk {
+                    open.insert(e.tid, (*n, e.caller.chunk));
+                }
+            }
+        }
+    }
+    out
 }
