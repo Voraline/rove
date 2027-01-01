@@ -194,3 +194,18 @@ fn a_yielding_pcalls_first_part_is_inside_it() {
     assert!(t.lines().any(|l| l.starts_with("\tprint(\"QA_01 inside pcall first\")")), "{t}");
 }
 
+/// A yield counted past its site's budget is made that many times on
+/// replay: a generator resumed once per logged yield must not be dead after
+/// its first (the owner's OB test: "cannot resume dead coroutine").
+#[test]
+fn counted_yields_are_made_that_many_times() {
+    let mut b = B::new("gen.lua");
+    let y = |v: f64| EventKind::Yield { values: vec![Value::Bool { v: true }, n(v)] };
+    b.thread(2, 1, SpawnHow::CoroutineWrap, func(5, None, 2, &[]));
+    b.ev(1, 2, EventKind::Spawn { how: SpawnHow::CoroutineWrap, child: 2, func: func(5, None, 2, &[]), delay_s: None, args: vec![] });
+    b.ev(2, 3, y(1.0));
+    b.ev(2, 3, EventKind::Repeat { site: Site { chunk: 0, line: 3, pc: 9 }, of: Box::new(y(27.0)), n: 105, first_seq: 3, last_seq: 110, first: None, varied: true });
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("for _ = 1, 105 do coroutine.yield(true, 27) end"), "{t}");
+}
