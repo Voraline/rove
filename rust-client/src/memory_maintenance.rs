@@ -497,6 +497,12 @@ fn collect_thread_allocator_forced() {
 #[cfg(any(not(feature = "allocator-mimalloc"), feature = "system-allocator"))]
 fn collect_thread_allocator_forced() {}
 
+/// envdeep2: the forced collect, for a worker thread that just freed a lot (the deep rebuild).
+#[cfg(feature = "rust-host")]
+pub(crate) fn collect_this_thread() {
+    collect_thread_allocator_forced();
+}
+
 #[cfg(feature = "rust-host")]
 unsafe extern "C" {
     fn rove_luau_free_page_slack(state: *mut mlua::ffi::lua_State, pages: *mut usize) -> usize;

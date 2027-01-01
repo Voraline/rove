@@ -23,7 +23,10 @@ pub(crate) mod verify;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap as StdHashMap, HashSet as StdHashSet};
+/// envdeep2: the reconstruction's maps hash with foldhash (SipHash was 15% of a deep rebuild).
+pub(crate) type HashMap<K, V> = StdHashMap<K, V, foldhash::fast::RandomState>;
+pub(crate) type HashSet<K> = StdHashSet<K, foldhash::fast::RandomState>;
 use std::time::{Duration, Instant};
 
 use mlua::Lua;
@@ -58,7 +61,7 @@ struct DeepOut {
     rolled: u64,
 }
 
-type SpillFn = unsafe extern "C" fn(*mut std::ffi::c_void, *const u64, usize);
+type SpillFn = unsafe extern "C" fn(*mut std::ffi::c_void, *mut u64, usize, usize, *mut usize) -> *mut u64;
 
 unsafe extern "C-unwind" {
     fn rove_envlog_recon_deep(state: *mut mlua::ffi::lua_State, spill: SpillFn, ctx: *mut std::ffi::c_void, chunk_words: u64, skip_after: u64, window_ops: u64);
@@ -100,21 +103,30 @@ const DEEP_OPS: u64 = 12_000_000;
 /// Deep's per-call budget when spilled: a window's graph holds its longest call whole (about 90
 /// bytes a node, 1-1.5 nodes an op), so this bounds the rebuild's memory (~300 MB).
 const DEEP_REGION: u64 = 2_500_000;
-/// Deep's rebuild time when spilled (windows past it are counted, not rebuilt).
-const DEEP_MS: u64 = 6_000;
+/// Deep's rebuild time when spilled, counted from the run's end (windows past it are counted, not
+/// rebuilt). envdeep2: the rebuild runs on its own thread, beside the script, so this no longer
+/// holds the session (it was 6 s on the session's thread).
+const DEEP_MS: u64 = 60_000;
 const DEEP_WORDS: u64 = 256_000_000;
 const DEEP_SKIP_AFTER: u64 = 1_000_000;
 const DEEP_WINDOW: u64 = 1_500_000;
 
 thread_local! {
     static DEEP: std::cell::RefCell<Option<Box<spill::DeepSpill>>> = const { std::cell::RefCell::new(None) };
+    /// envdeep2: the deep reconstruction of the run on this thread (its own thread does the work).
+    static JOB: std::cell::RefCell<Option<Job>> = const { std::cell::RefCell::new(None) };
 }
 
+/// A secret test that any thread may call (the deep reconstruction runs off the Lua thread).
+pub(crate) type Secret = std::sync::Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
 /// Starts the trace (after rove_envlog_begin). `dir`: the run's spill directory (deep writes
-/// its records there; else the system's temp dir).
-pub(crate) fn start(lua: &Lua, mult: u64, dir: Option<std::path::PathBuf>, run: &str) {
+/// its records there; else the system's temp dir). `names` (closure address -> name) and
+/// `secret` are for a deep trace's reconstruction, which starts with the run on its own thread.
+pub(crate) fn start(lua: &Lua, mult: u64, dir: Option<std::path::PathBuf>, run: &str, names: &StdHashMap<usize, String>, secret: Secret) {
     MULT.with(|m| m.set(mult));
     DEEP.with(|d| *d.borrow_mut() = None);
+    JOB.with(|j| *j.borrow_mut() = None);
     let sp = if mult > 1 && std::env::var("ROVE_RECON_CLASSIC").is_err() { spill::DeepSpill::open(Some(dir.unwrap_or_else(std::env::temp_dir)), run) } else { None };
     SPILLED.with(|s| s.set(sp.is_some()));
     let (ops, words, region) = budgets(mult);
@@ -127,7 +139,13 @@ pub(crate) fn start(lua: &Lua, mult: u64, dir: Option<std::path::PathBuf>, run: 
         unsafe {
             let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_deep(state, spill::on_chunk, ctx, spill::CHUNK_WORDS, skip, win));
         }
+        let cnames: HashMap<u64, String> = names.iter().map(|(k, v)| (*k as u64, v.clone())).collect();
+        let job = Job::start(run, sp.live_reader(), cnames, secret, mult);
         DEEP.with(|d| *d.borrow_mut() = Some(sp));
+        if job.is_some() {
+            super::RECON_POLL.store(true, std::sync::atomic::Ordering::Release);
+        }
+        JOB.with(|j| *j.borrow_mut() = job);
     }
 }
 
@@ -172,20 +190,27 @@ fn cut_labels(g: &Graph) -> Cuts {
 /// (algorithms, the note, deep's report lines, a hint: "deep" when a normal trace was cut where deep goes on)
 pub(crate) type Finished = (Vec<ReconAlg>, Option<String>, Vec<String>, Option<String>);
 
-pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(&[u8]) -> bool, left: Duration) -> Finished {
+pub(crate) fn finish(lua: &Lua, names: &StdHashMap<usize, String>, secret: &dyn Fn(&[u8]) -> bool, left: Duration) -> Finished {
     let mut out = ReconOut { w: std::ptr::null(), n: 0, ops: 0, cut: 0, seen: 0, regions: 0, rcut: 0 };
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_take(state, &mut out));
     }
-    let cnames: HashMap<u64, String> = names.iter().map(|(k, v)| (*k as u64, v.clone())).collect();
     let mult = MULT.with(|m| m.get()).max(1);
-    if let Some(sp) = DEEP.with(|d| d.borrow_mut().take()) {
+    if let Some(mut sp) = DEEP.with(|d| d.borrow_mut().take()) {
         let mut ds = DeepOut::default();
         unsafe {
             let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_deep_stats(state, &mut ds));
             let _ = lua.exec_raw::<()>((), |state| rove_envlog_recon_free(state));
         }
-        return finish_spilled(sp, &out, ds, cnames, secret, mult, left);
+        // envdeep2: the rest of the records to disk; the job's thread rebuilds what is left and
+        // the run's "ended" waits for it (envlog `poll_recon`).
+        sp.finish();
+        let fin = FinalInfo { ops: out.ops, cut: out.cut, seen: out.seen, regions: out.regions, rcut: out.rcut, ds };
+        if JOB.with(|j| j.borrow_mut().as_mut().is_some_and(|job| job.end(fin, sp))) {
+            return (Vec::new(), None, Vec::new(), None);
+        }
+        JOB.with(|j| *j.borrow_mut() = None);
+        return (Vec::new(), Some("the deep reconstruction could not start".into()), Vec::new(), None);
     }
     if out.w.is_null() || out.n == 0 {
         unsafe {
@@ -195,6 +220,7 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
     }
     let t0 = Instant::now();
     set_deadline(mult, left);
+    let cnames: HashMap<u64, String> = names.iter().map(|(k, v)| (*k as u64, v.clone())).collect();
     let mut g = Graph::new(cnames);
     {
         // Read in place (a copy of the stream doubled the peak memory); freed right after.
@@ -220,65 +246,216 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
     (algs, note, Vec::new(), hint)
 }
 
-/// Trace "deep" (envdeep): the stream comes back from disk in chunks. A first pass reads its
-/// strings, protos, the regions taken back (their records are dropped) and the windows; then each
-/// window is built as a graph of its own, rebuilt, and dropped before the next (the memory of one
-/// window, whatever the run traced).
-fn finish_spilled(mut sp: Box<spill::DeepSpill>, out: &ReconOut, ds: DeepOut, cnames: HashMap<u64, String>, secret: &dyn Fn(&[u8]) -> bool, mult: u64, left: Duration) -> Finished {
-    let t0 = Instant::now();
-    sp.finish();
-    let (lost, bytes, words, mem_bytes, why_mem) = {
-        let s = sp.stats.lock().unwrap();
-        (s.lost, s.bytes, s.words, s.mem_bytes, s.error.clone())
-    };
-    set_deadline(mult, left);
+/// What the run's end tells the deep reconstruction (the engine's counts; it is freed then).
+pub(crate) struct FinalInfo {
+    ops: u64,
+    cut: u8,
+    seen: u64,
+    regions: u32,
+    rcut: u32,
+    ds: DeepOut,
+}
+
+/// envdeep2: how far a deep reconstruction is (the page shows it while it runs).
+#[derive(Default, Clone)]
+pub(crate) struct Progress {
+    /// Windows rebuilt, and windows the trace has so far (all of them once the run ended).
+    pub done: u32,
+    pub windows: u32,
+    /// The function being rebuilt (its label as the log writes it).
+    pub current: String,
+    /// "recording" (the run goes on), "rebuilding" (it ended, windows are left), "done".
+    pub stage: &'static str,
+    pub verified: u32,
+    pub partial: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct JobShared {
+    /// Stop now (the run was stopped or dropped while it rebuilt): what is rebuilt is kept.
+    pub cancel: std::sync::atomic::AtomicBool,
+    /// When the run ended (the time budget counts from there).
+    ended: std::sync::Mutex<Option<Instant>>,
+    budget_ms: std::sync::atomic::AtomicU64,
+    pub prog: std::sync::Mutex<Progress>,
+}
+
+impl JobShared {
+    fn over(&self) -> bool {
+        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        let e = *self.ended.lock().unwrap();
+        e.is_some_and(|t| t.elapsed().as_millis() as u64 > self.budget_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    fn set(&self, f: impl FnOnce(&mut Progress)) {
+        if let Ok(mut p) = self.prog.lock() {
+            f(&mut p);
+        }
+    }
+}
+
+thread_local! {
+    /// On a deep reconstruction's thread: its job (over() reads the cancel flag and the budget).
+    static LIVE_JOB: std::cell::RefCell<Option<std::sync::Arc<JobShared>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The function being rebuilt, for the progress events (a deep reconstruction's thread).
+fn progress_fn(label: &str) {
+    LIVE_JOB.with(|j| {
+        if let Some(j) = j.borrow().as_ref() {
+            j.set(|p| {
+                p.current.clear();
+                p.current.push_str(label);
+            });
+        }
+    });
+}
+
+/// envdeep2: trace "deep"'s reconstruction. It starts with the run, on a thread of its own, and
+/// rebuilds each window of the trace as soon as its records are on disk and final (no region in it
+/// can be taken back any more), so most of it is done while the script runs; the run's end only
+/// waits for the last window(s). Its time budget (DEEP_MS, from the run's end) replaces the 6 s cap
+/// that ran on the session's thread.
+pub(crate) struct Job {
+    pub run: String,
+    pub shared: std::sync::Arc<JobShared>,
+    th: Option<std::thread::JoinHandle<Finished>>,
+    fin: Option<std::sync::mpsc::SyncSender<FinalInfo>>,
+    /// The records file (kept open until the thread is done with it).
+    sp: Option<Box<spill::DeepSpill>>,
+    pub started: Instant,
+}
+
+impl Job {
+    fn start(run: &str, rd: spill::LiveReader, cnames: HashMap<u64, String>, secret: Secret, mult: u64) -> Option<Job> {
+        let shared = std::sync::Arc::new(JobShared::default());
+        let want: u64 = std::env::var("ROVE_RECON_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEEP_MS);
+        shared.budget_ms.store(want, std::sync::atomic::Ordering::Relaxed);
+        shared.set(|p| p.stage = "recording");
+        let (tx, rx) = std::sync::mpsc::sync_channel::<FinalInfo>(1);
+        let sh = shared.clone();
+        let th = std::thread::Builder::new()
+            .name("envrecon-deep".into())
+            .spawn(move || {
+                // (below the script's priority: it uses the cores the script leaves)
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                    libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+                }
+                let r = deep_thread(rd, rx, cnames, &*secret, mult, sh);
+                // (its graphs are freed: their pages go back now, before the log is written)
+                crate::memory_maintenance::collect_this_thread();
+                r
+            })
+            .ok()?;
+        Some(Job { run: run.to_string(), shared, th: Some(th), fin: Some(tx), sp: None, started: Instant::now() })
+    }
+
+    /// The run ended: the engine's counts go to the thread. False: the thread is gone.
+    fn end(&mut self, fin: FinalInfo, sp: Box<spill::DeepSpill>) -> bool {
+        *self.shared.ended.lock().unwrap() = Some(Instant::now());
+        self.shared.set(|p| p.stage = "rebuilding");
+        self.sp = Some(sp);
+        self.fin.take().is_some_and(|tx| tx.send(fin).is_ok())
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.th.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.shared.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The result (after `finished`); the records file goes.
+    pub(crate) fn take(&mut self) -> Finished {
+        let got = self.th.take().and_then(|t| t.join().ok());
+        if let Some(mut sp) = self.sp.take() {
+            sp.remove();
+        }
+        got.unwrap_or_else(|| (Vec::new(), Some("the deep reconstruction stopped with an error".into()), Vec::new(), None))
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // (the session ended first: the thread stops at its next check)
+        self.cancel();
+        drop(self.fin.take());
+    }
+}
+
+/// The deep reconstruction of the run on this thread, if any: (run, progress, finished).
+pub(crate) fn job_state() -> Option<(String, Progress, bool)> {
+    JOB.with(|j| j.borrow().as_ref().map(|j| (j.run.clone(), j.shared.prog.lock().map(|p| p.clone()).unwrap_or_default(), j.finished())))
+}
+
+/// Milliseconds since the deep reconstruction on this thread started (with its run).
+pub(crate) fn job_ms() -> Option<u64> {
+    JOB.with(|j| j.borrow().as_ref().map(|j| j.started.elapsed().as_millis() as u64))
+}
+
+/// Takes the finished deep reconstruction of `run` (None: none, or still running).
+pub(crate) fn job_take(run: &str) -> Option<Finished> {
+    JOB.with(|j| {
+        let mut j = j.borrow_mut();
+        if !j.as_ref().is_some_and(|x| x.run == run && x.finished()) {
+            return None;
+        }
+        let mut job = j.take()?;
+        Some(job.take())
+    })
+}
+
+/// Stops the deep reconstruction of `run` (what is rebuilt so far is kept).
+pub(crate) fn job_cancel(run: &str) {
+    JOB.with(|j| {
+        if let Some(x) = j.borrow().as_ref().filter(|x| x.run == run) {
+            x.cancel();
+        }
+    });
+}
+
+/// A deep reconstruction is going on this thread (for the run that just ended or still runs).
+pub(crate) fn job_pending(run: &str) -> bool {
+    JOB.with(|j| j.borrow().as_ref().is_some_and(|x| x.run == run))
+}
+
+/// The thread: reads the trace's frames as the writer makes them final, a window at a time (each
+/// window's graph is built, rebuilt, and dropped before the next: the memory of one window,
+/// whatever the run traced), then, after the run's end, writes the deep report.
+fn deep_thread(mut rd: spill::LiveReader, fin_rx: std::sync::mpsc::Receiver<FinalInfo>, cnames: HashMap<u64, String>, secret: &dyn Fn(&[u8]) -> bool, mult: u64, job: std::sync::Arc<JobShared>) -> Finished {
+    let mut hist: Option<[(u64, u64); 32]> = (std::env::var_os("ROVE_RECON_KINDS").is_some()).then_some([(0, 0); 32]);
+    MULT.with(|m| m.set(mult));
+    SPILLED.with(|s| s.set(true));
+    DEADLINE.with(|d| d.set(None));
+    SQUEEZED.with(|q| q.set(false));
     DROPPED.with(|d| d.set(0));
     LARGE.with(|d| d.borrow_mut().clear());
     CROSS.with(|c| *c.borrow_mut() = Some(Cross::default()));
-    // Pass 1, from what the writer thread collected while the script ran.
-    let mut g0 = Graph::new(HashMap::new());
-    let mut side = std::mem::take(&mut sp.side);
-    g0.prepass(&side.dict);
-    // serial -> its records are dropped (its region was taken back). By index, not hashed: it is
-    // read for every record of the trace (tens of millions), and SipHash there cost seconds.
-    let rolled: HashSet<u32> = side.rolled.iter().copied().collect();
-    let mut drop_serial: Vec<bool> = Vec::new();
-    if !rolled.is_empty() {
-        let max = side.enters.iter().map(|(s, _)| *s as usize).max().unwrap_or(0);
-        let mut root_of: Vec<u32> = vec![0; max + 1];
-        drop_serial = vec![false; max + 1];
-        for (serial, parent) in &side.enters {
-            let p = *parent as usize;
-            let root = if *parent == 0 { *serial } else { root_of.get(p).copied().filter(|r| *r != 0).unwrap_or(*parent) };
-            root_of[*serial as usize] = root;
-            drop_serial[*serial as usize] = rolled.contains(&root);
-        }
-    }
-    let nwin = side.windows + 1;
-    let side_cuts = std::mem::take(&mut side.rcuts);
-    drop(side);
-    if std::env::var("ROVE_RECON_DEBUG").is_ok() {
-        eprintln!("recon: deep pass 1 {} ms: {} words, {} regions taken back, {nwin} windows", t0.elapsed().as_millis(), words, rolled.len());
-    }
-    // Pass 2, a window at a time.
+    LIVE_JOB.with(|j| *j.borrow_mut() = Some(job.clone()));
+    let dbg = std::env::var("ROVE_RECON_DEBUG").is_ok();
+    let t_start = Instant::now();
     let mut algs: Vec<ReconAlg> = Vec::new();
-    let mut cuts: Cuts = Vec::new();
     let mut built = 0u32;
     let mut peak_nodes = 0usize;
     let mut late_windows = 0u32;
-    let mut g = Graph::new(cnames.clone());
-    g.strs = std::mem::take(&mut g0.strs);
-    g.protos = std::mem::take(&mut g0.protos);
-    // (the cuts of every window, from the writer thread's scan: windows past the time are not read)
-    cuts.extend(side_cuts.iter().map(|(proto, why, ops)| (proto_label(&g, *proto), *why, *ops)));
     let mut seen_windows = 0u32;
-    let mut run_window = |g: &mut Graph, algs: &mut Vec<ReconAlg>, _cuts: &mut Cuts| {
+    let mut g = Graph::new(cnames.clone());
+    // Incremental pass 1 (the writer's scan): the strings and protos read so far, the frames'
+    // roots, the regions taken back.
+    let (mut dict_at, mut enters_at, mut rolled_at) = (0usize, 0usize, 0usize);
+    let mut root_of: Vec<u32> = Vec::new();
+    let mut rolled_root: Vec<bool> = Vec::new();
+    let mut run_window = |g: &mut Graph, algs: &mut Vec<ReconAlg>, late: &mut u32| {
         peak_nodes = peak_nodes.max(g.nodes.len());
         if g.frames.is_empty() {
             return;
         }
         if over() {
-            late_windows += 1;
+            *late += 1;
             return;
         }
         built += 1;
@@ -295,82 +472,203 @@ fn finish_spilled(mut sp: Box<spill::DeepSpill>, out: &ReconOut, ds: DeepOut, cn
                 None => algs.push(a),
             }
         }
+        let (v, p) = (algs.iter().filter(|a| a.status == "verified").count() as u32, algs.iter().filter(|a| a.status != "verified").count() as u32);
+        job.set(|pr| {
+            pr.done += 1;
+            pr.verified = v;
+            pr.partial = p;
+            pr.current.clear();
+        });
     };
-    let mut buf: Vec<u64> = Vec::new();
     // ROVE_RECON_DUMP=<file>: the raw stream as read back (measurement, as stats.rs for a normal trace).
     let mut dump = std::env::var("ROVE_RECON_DUMP").ok().and_then(|p| std::fs::File::create(p).ok());
-    if let Some(rd) = sp.reader() {
-        for ch in rd {
+    let mut frame_i = 0usize;
+    let mut cur: Option<(u64, Vec<u64>)> = None; // (start, words) of the frame being read
+    let mut off = 0usize; // next record in it
+    let cancel = || job.cancel.load(std::sync::atomic::Ordering::Relaxed);
+    'frames: loop {
+        if over() {
+            break;
+        }
+        if cur.is_none() {
+            let Some((start, _n, _safe)) = rd.wait(frame_i, &cancel) else { break };
+            let Some(w) = rd.frame(frame_i) else { break };
             if let Some(f) = dump.as_mut() {
                 use std::io::Write;
-                let b = unsafe { std::slice::from_raw_parts(ch.as_ptr() as *const u8, ch.len() * 8) };
+                let b = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 8) };
                 let _ = f.write_all(b);
             }
-            if over() {
-                break; // (the windows not read yet are counted below)
-            }
-            // The records of the regions taken back out (logical rollback) are dropped.
-            let ch = if rolled.is_empty() {
-                ch
+            cur = Some((start, w));
+            off = 0;
+        }
+        // The side's news (what the writer read up to now covers this frame).
+        {
+            let st = rd.live.st.lock().unwrap();
+            let sd = &st.side;
+            if dict_at < sd.dict.len() {
+                let d = sd.dict[dict_at..].to_vec();
+                dict_at = sd.dict.len();
+                drop(st);
+                g.prepass(&d);
             } else {
-                buf.clear();
-                let mut i = 0usize;
-                while i < ch.len() {
-                    let Some(n) = spill::rec_len(&ch, i) else { break };
-                    let drop = spill::rec_serial(&ch, i).is_some_and(|s| drop_serial.get(s as usize).copied().unwrap_or(false));
-                    if !drop {
-                        buf.extend_from_slice(&ch[i..(i + n).min(ch.len())]);
-                    }
-                    i += n;
+                drop(st);
+            }
+            let st = rd.live.st.lock().unwrap();
+            let sd = &st.side;
+            for (serial, parent) in &sd.enters[enters_at..] {
+                let s = *serial as usize;
+                if root_of.len() <= s {
+                    root_of.resize(s + 1, 0);
                 }
-                std::mem::take(&mut buf)
+                let p = *parent as usize;
+                root_of[s] = if *parent == 0 { *serial } else { root_of.get(p).copied().filter(|r| *r != 0).unwrap_or(*parent) };
+            }
+            enters_at = sd.enters.len();
+            for r in &sd.rolled[rolled_at..] {
+                let r = *r as usize;
+                if rolled_root.len() <= r {
+                    rolled_root.resize(r + 1, false);
+                }
+                rolled_root[r] = true;
+            }
+            rolled_at = sd.rolled.len();
+        }
+        let (start, w) = cur.as_ref().unwrap();
+        let (safe, ended) = rd.safe();
+        let end = w.len();
+        // Final records of this frame: up to `safe` (the newest region may still be taken back).
+        let limit = if ended { end } else { (safe.saturating_sub(*start) as usize).min(end) };
+        if limit <= off {
+            // Nothing new is final yet: wait for the writer (a region still recording).
+            if ended || cancel() {
+                cur = None;
+                frame_i += 1;
+                continue;
+            }
+            let st = rd.live.st.lock().unwrap();
+            let _ = rd.live.cv.wait_timeout(st, Duration::from_millis(50)).unwrap();
+            continue;
+        }
+        let mut seg = off; // start of the records not fed yet
+        let mut i = off;
+        let drop_of = |w: &[u64], i: usize| -> bool {
+            if rolled_at == 0 {
+                return false;
+            }
+            spill::rec_serial(w, i).is_some_and(|s| root_of.get(s as usize).copied().is_some_and(|r| rolled_root.get(r as usize).copied().unwrap_or(false)))
+        };
+        let mut new_window = false;
+        while i < limit {
+            let Some(n) = spill::rec_len(w, i) else {
+                i = end;
+                break;
             };
-            let mut start = 0usize;
-            let mut i = 0usize;
-            while i < ch.len() {
-                let Some(n) = spill::rec_len(&ch, i) else { break };
-                if (ch[i] & 0xff) as u8 == 17 {
-                    g.feed(&ch[start..i]);
-                    seen_windows += 1;
-                    run_window(&mut g, &mut algs, &mut cuts);
-                    let mut ng = Graph::new(cnames.clone());
-                    ng.strs = std::mem::take(&mut g.strs);
-                    ng.protos = std::mem::take(&mut g.protos);
-                    g = ng;
-                    start = i + n;
-                }
+            let kind = (w[i] & 0xff) as u8;
+            if let Some(h) = hist.as_mut() {
+                h[kind as usize & 31].0 += 1;
+                h[kind as usize & 31].1 += n as u64;
+            }
+            if kind == 17 {
+                g.feed(&w[seg..i]);
+                seg = i + n;
                 i += n;
+                new_window = true;
+                break;
             }
-            if start < ch.len() {
-                g.feed(&ch[start..]);
+            if drop_of(w, i) {
+                // (a region taken back: its records out, the rest fed as they are)
+                g.feed(&w[seg..i]);
+                seg = i + n;
             }
-            buf = ch;
+            i += n;
+        }
+        if seg < i {
+            g.feed(&w[seg..i]);
+        }
+        off = i;
+        if new_window {
+            seen_windows += 1;
+            job.set(|p| p.windows = p.windows.max(seen_windows + 1));
+            run_window(&mut g, &mut algs, &mut late_windows);
+            let mut ng = Graph::new(cnames.clone());
+            ng.strs = std::mem::take(&mut g.strs);
+            ng.protos = std::mem::take(&mut g.protos);
+            g = ng;
+        }
+        if off >= end {
+            cur = None;
+            frame_i += 1;
+        }
+        if cancel() && ended {
+            break 'frames;
         }
     }
+    if let Some(h) = hist.as_ref() {
+        let t: u64 = h.iter().map(|x| x.1).sum::<u64>().max(1);
+        let rows: Vec<String> = h.iter().enumerate().filter(|(_, x)| x.0 > 0).map(|(k, x)| format!("{k}:{}rec/{}w({}%)", x.0, x.1, x.1 * 100 / t)).collect();
+        eprintln!("recon: deep stream kinds {}", rows.join(" "));
+    }
+    // The run's end (its counts), then the last window.
+    let fin = loop {
+        match fin_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(f) => break Some(f),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !cancel() => continue,
+            _ => break None,
+        }
+    };
     seen_windows += 1;
-    run_window(&mut g, &mut algs, &mut cuts);
+    run_window(&mut g, &mut algs, &mut late_windows);
+    drop(g);
+    let nwin = rd.live.st.lock().map(|s| s.side.windows + 1).unwrap_or(seen_windows);
     late_windows += nwin.saturating_sub(seen_windows);
-    let late = over() || late_windows > 0;
-    DEADLINE.with(|d| d.set(None));
+    let cancelled = cancel();
+    let late = late_windows > 0;
+    let t_end = job.ended.lock().unwrap().unwrap_or_else(Instant::now);
     CROSS.with(|c| *c.borrow_mut() = None);
-    sp.remove();
-    drop(sp);
+    let side_cuts: Cuts = {
+        let st = rd.live.st.lock().unwrap();
+        let mut g0 = Graph::new(HashMap::default());
+        g0.prepass(&st.side.dict);
+        st.side.rcuts.iter().map(|(proto, why, ops)| (proto_label(&g0, *proto), *why, *ops)).collect()
+    };
+    let Some(fin) = fin else {
+        return (Vec::new(), None, Vec::new(), None);
+    };
+    let out = ReconOut { w: std::ptr::null(), n: 0, ops: fin.ops, cut: fin.cut, seen: fin.seen, regions: fin.regions, rcut: fin.rcut };
+    let ds = fin.ds;
+    if dbg {
+        eprintln!("recon: deep {} ms after the run's end ({} ms in all): {built} window(s) rebuilt of {nwin}, {late_windows} late", t_end.elapsed().as_millis(), t_start.elapsed().as_millis());
+    }
     // Verified first, then in the order found.
     algs.sort_by_key(|a| if a.status == "verified" { 0 } else { 1 });
     algs.truncate(MAX_ALGS);
+    job.set(|p| {
+        p.stage = "done";
+        p.done = built;
+        p.windows = nwin;
+        p.current.clear();
+    });
+    let (lost, bytes, words, mem_bytes, why_mem) = rd.stats();
+    let cuts = side_cuts;
     let mut rep: Vec<String> = Vec::new();
     let folded = if ds.skips > 0 { format!(", plus {} ops run in {} loop(s) that repeated themselves (followed, not recorded: folded)", thousands(ds.skipped), thousands(ds.skips as u64)) } else { String::new() };
     let hwm = peak_rss_mb().map(|m| format!(" The worker's peak memory so far: {m} MB.")).unwrap_or_default();
     rep.push(format!("Reconstruction (trace deep): {} ops recorded in {} call(s){folded}.{hwm}", thousands(out.ops), thousands(out.regions as u64)));
+    let after = t_end.elapsed().as_secs_f64();
     rep.push(format!(
-        "  records: {} MB {} ({} MB before compression), rebuilt as {} window(s) of at most {} nodes in {:.1} s{}",
+        "  records: {} MB {} ({} MB before compression), rebuilt as {} window(s) of at most {} nodes, {:.1} s after the run ended ({:.1} s in all, beside the script){}",
         (bytes + (1 << 19)) >> 20,
         if mem_bytes == 0 { "on disk" } else if mem_bytes >= bytes { "compressed, in memory" } else { "compressed, on disk and in memory" },
         (words * 8 + (1 << 19)) >> 20,
         nwin,
         thousands(peak_nodes as u64),
-        t0.elapsed().as_secs_f64(),
-        if late_windows > 0 { format!("; {late_windows} window(s) not rebuilt: the reconstruction's time ran out") } else { String::new() }
+        after,
+        t_start.elapsed().as_secs_f64(),
+        if late_windows > 0 {
+            if cancelled { format!("; {late_windows} window(s) not rebuilt: the run was stopped while it rebuilt") } else { format!("; {late_windows} window(s) not rebuilt: the reconstruction's time ran out") }
+        } else {
+            String::new()
+        }
     ));
     let verified: Vec<String> = algs.iter().filter(|a| a.status == "verified").map(|a| a.name.clone()).collect();
     let partial: Vec<String> = algs.iter().filter(|a| a.status != "verified").map(|a| a.name.clone()).collect();
@@ -416,7 +714,8 @@ fn finish_spilled(mut sp: Box<spill::DeepSpill>, out: &ReconOut, ds: DeepOut, cn
     } else if mem_bytes > 0 {
         rep.push(format!("  {} MB of the records were kept in memory, not on disk ({why_mem})", (mem_bytes + (1 << 19)) >> 20));
     }
-    let note = build_note(&cuts, out, late, t0, mult);
+    let note = build_note(&cuts, &out, late, t_end, mult);
+    LIVE_JOB.with(|j| *j.borrow_mut() = None);
     (algs, note, rep, None)
 }
 
@@ -582,7 +881,7 @@ thread_local! {
 
 /// The reconstruction's time is up (ROVE_RECON_MS, default 2500 ms of wall time for all of it; deep 8x).
 pub(crate) fn over() -> bool {
-    DEADLINE.with(|d| d.get().is_some_and(|t| Instant::now() > t))
+    DEADLINE.with(|d| d.get().is_some_and(|t| Instant::now() > t)) || LIVE_JOB.with(|j| j.borrow().as_ref().is_some_and(|j| j.over()))
 }
 
 /// Time left for the reconstruction (a check gets at least 100 ms, at most 1.5 s).
@@ -681,7 +980,7 @@ struct Scoring {
 fn score_frames(g: &Graph, ix: &Index, frames: &mut dyn Iterator<Item = u32>, inside: bool, sc: &mut Scoring, none: &HashMap<u32, u32>) -> Vec<Cand> {
     let dbg = std::env::var("ROVE_RECON_DEBUG").is_ok();
     let mut cands: Vec<Cand> = Vec::new();
-    let mut qual: HashSet<u32> = HashSet::new();
+    let mut qual: HashSet<u32> = HashSet::default();
     for fi in frames {
         if over() {
             break;
@@ -786,8 +1085,8 @@ fn score_frames(g: &Graph, ix: &Index, frames: &mut dyn Iterator<Item = u32>, in
 fn pick_roots(g: &Graph, ix: &Index, cands: &mut [Cand]) -> Vec<(u32, Vec<u32>, u32)> {
     cands.sort_by(|a, b| b.size.cmp(&a.size).then(a.frame.cmp(&b.frame)));
     let mut roots: Vec<u32> = Vec::new();
-    let mut root_set: HashSet<u32> = HashSet::new();
-    let mut covered: HashSet<u32> = HashSet::new();
+    let mut root_set: HashSet<u32> = HashSet::default();
+    let mut covered: HashSet<u32> = HashSet::default();
     let mut by_closure: Vec<(u32, Vec<u32>, u32)> = Vec::new();
     for c in cands.iter() {
         if covered.contains(&c.frame) {
@@ -836,18 +1135,18 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
     let ix = Index::new(g);
     slow("index", t0);
     let t0 = Instant::now();
-    let none: HashMap<u32, u32> = HashMap::new();
+    let none: HashMap<u32, u32> = HashMap::default();
     let dbg = std::env::var("ROVE_RECON_DEBUG").is_ok();
     // Candidates: frames with parameters whose data feeds crypto-ish ops.
     let large = CROSS.with(|c| c.borrow().as_ref().map(|c| c.large.clone()).unwrap_or_default());
-    let mut sc = Scoring { per_closure: HashMap::new(), seen: HashSet::new(), large, work: 0 };
+    let mut sc = Scoring { per_closure: HashMap::default(), seen: HashSet::default(), large, work: 0 };
     let mut cands = score_frames(g, &ix, &mut (0..g.frames.len() as u32), true, &mut sc, &none);
     slow("scoring", t0);
     let by_closure = pick_roots(g, &ix, &mut cands);
     let mut algs = Vec::new();
     // (closure, first frame) tried: a descent may bring the same closure again with other frames
     // (a recursive interpreter: each level is a frame of the same function).
-    let mut done: HashSet<(u32, u32)> = HashSet::new();
+    let mut done: HashSet<(u32, u32)> = HashSet::default();
     // The scoring lift's size per root frame: a root far past the limit is not rebuilt at all
     // (its helper search and twelve more lifts took seconds, past the time limit, on Luraph's
     // and Prometheus' loaders, only for the result to be rejected as too large).
@@ -922,6 +1221,7 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
             }
         }
         let tr = Instant::now();
+        progress_fn(&frame_label(g, frames[0]));
         let mut rb = rebuild(g, &ix, cl, &frames, secret);
         slow(&format!("rebuild of frame {}", frames[0]), tr);
         // envdeep vmflow: partial on branches: once more with tables never written as constants
@@ -1180,7 +1480,7 @@ fn write_fn(g: &Graph, lf: &Lifted, nm: &mut Names, name: &str) -> (emit::FnText
     if std::env::var("ROVE_RECON_DEBUG").is_ok() {
         eprintln!("recon: roll {name} ({} stmts) took {} ms", lf.stmts.len(), t0.elapsed().as_millis());
     }
-    let mut used = HashSet::new();
+    let mut used = HashSet::default();
     // (its parameter names are reserved while it is written: no local shadows them)
     let before: HashSet<String> = nm.used.clone();
     let params = param_names(lf, nm, &mut used);
@@ -1259,7 +1559,7 @@ fn extend_peeled(g: &Graph, lf: &Lifted, rl: &roll::Rolled) -> Option<(Lifted, u
                 *t = shift(*t);
             }
         }
-        out.hints = HashMap::new();
+        out.hints = HashMap::default();
         for (k, v) in &lf.hints {
             let (t, o) = (k >> 8, k & 0xff);
             out.hints.insert(shift(t) << 8 | o, v.clone());
@@ -1302,7 +1602,7 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         }
     }
     closures.sort_by(|a, b| b.1.cmp(&a.1));
-    let mut helpers: HashMap<u32, u32> = HashMap::new();
+    let mut helpers: HashMap<u32, u32> = HashMap::default();
     let mut hlist: Vec<Helper> = Vec::new();
     let th = Instant::now();
     for (hc, _) in closures.iter().take(24) {
@@ -1409,7 +1709,7 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     let entry0 = g.frames[root as usize].first;
     let mut lifted = lifted;
     {
-        let mut name_for: HashMap<u32, String> = HashMap::new();
+        let mut name_for: HashMap<u32, String> = HashMap::default();
         for lf in lifted.iter().chain(hlist.iter().map(|h| &h.lf)) {
             for (tid, o) in &lf.tables {
                 if *o == TabOrigin::Captured && !lf.table_names.contains_key(tid) && !name_for.contains_key(tid) {
@@ -1718,7 +2018,9 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     if !branches.is_empty() {
         status_ok = false;
         for (l, c) in branches.iter().take(4) {
-            notes.push(format!("partial: a branch on the data at L{l} ({c}) went only one way in every recorded call; the other path never ran, so it is not in the reconstruction"));
+            let (c, why) = c.split_once('\u{1f}').unwrap_or((c.as_str(), ""));
+            let why = if why.is_empty() { String::new() } else { format!(" ({why})") };
+            notes.push(format!("partial: a branch on the data at L{l}, `{c}`{why}, went only one way in every recorded call; the other path never ran, so it is not in the reconstruction"));
         }
     }
     let mut guesses: Vec<String> = Vec::new();
@@ -1758,7 +2060,20 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     } else if let Some(f) = &detail_fail {
         format!("{matched} of {ncalls} recorded calls reproduced; {f}")
     } else {
-        format!("{matched} of {ncalls} recorded calls reproduced, but see below")
+        let mut why: Vec<&str> = Vec::new();
+        if !branches.is_empty() {
+            why.push(if branches.len() == 1 { "a branch went only one way, so the other path is missing" } else { "branches went only one way, so their other paths are missing" });
+        }
+        if !unrolled.is_empty() {
+            why.push("a loop is written out, not rebuilt");
+        }
+        if !opaque.is_empty() {
+            why.push("it calls functions the log cannot see into");
+        }
+        if why.is_empty() {
+            why.push("parts of it are missing");
+        }
+        format!("{matched} of {ncalls} recorded calls reproduced, but {} (the partial: lines say where)", why.join("; "))
     };
     let const_vals: Vec<Vec<f64>> = nm.consts.iter().map(|(_, v)| v.iter().filter_map(|x| x.as_num()).collect()).collect();
     let ts = Instant::now();
@@ -1808,7 +2123,7 @@ fn random_source(g: &Graph, c: &[(Val, Val)], before: graph::NodeId) -> String {
     if vals.is_empty() {
         return String::new();
     }
-    let mut seen: HashSet<u64> = HashSet::new();
+    let mut seen: HashSet<u64> = HashSet::default();
     for i in 0..(before as usize).min(g.nodes.len()) {
         let nd = &g.nodes[i];
         if nd.kind != graph::K::Res || nd.x != 0 {

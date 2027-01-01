@@ -155,7 +155,215 @@ struct ReconRetry
     uint32_t seen = 0;
 };
 
-typedef void (*ReconSpillFn)(void* ctx, const uint64_t* w, size_t n);
+// envdeep2: the handoff passes the chunk's buffer itself (malloc'd; the Rust side frees it) and
+// gets an empty one back (malloc'd, capacity in *new_cap; null: none, the next append grows).
+typedef uint64_t* (*ReconSpillFn)(void* ctx, uint64_t* w, size_t n, size_t cap, size_t* new_cap);
+
+// envdeep2: the stream's words (and a record's values) in a buffer whose append is inlined
+// (std::vector's push_back was an out-of-line call per word, 65 call sites in the hook). The same
+// operations the trace uses; `insert` only appends.
+struct ReconWords
+{
+    uint64_t* p = nullptr;
+    size_t n = 0, cap = 0;
+    ReconWords() = default;
+    ReconWords(const ReconWords&) = delete;
+    ReconWords& operator=(const ReconWords&) = delete;
+    ~ReconWords()
+    {
+        free(p);
+    }
+    void grow(size_t need)
+    {
+        size_t c = cap ? cap * 2 : 256;
+        while (c < need)
+            c *= 2;
+        uint64_t* q = (uint64_t*)realloc(p, c * sizeof(uint64_t));
+        if (!q)
+            abort();
+        p = q;
+        cap = c;
+    }
+    __attribute__((always_inline)) inline void push_back(uint64_t v)
+    {
+        if (LUAU_UNLIKELY(n == cap))
+            grow(n + 1);
+        p[n++] = v;
+    }
+    void reserve(size_t c)
+    {
+        if (c > cap)
+        {
+            uint64_t* q = (uint64_t*)realloc(p, c * sizeof(uint64_t));
+            if (!q)
+                abort();
+            p = q;
+            cap = c;
+        }
+    }
+    void release()
+    {
+        free(p);
+        p = nullptr;
+        n = cap = 0;
+    }
+    size_t size() const
+    {
+        return n;
+    }
+    bool empty() const
+    {
+        return n == 0;
+    }
+    void clear()
+    {
+        n = 0;
+    }
+    uint64_t* data()
+    {
+        return p;
+    }
+    uint64_t* begin()
+    {
+        return p;
+    }
+    uint64_t* end()
+    {
+        return p + n;
+    }
+    uint64_t& operator[](size_t i)
+    {
+        return p[i];
+    }
+    void resize(size_t m, uint64_t fill = 0)
+    {
+        if (m > cap)
+            grow(m);
+        for (size_t i = n; i < m; i++)
+            p[i] = fill;
+        n = m;
+    }
+    template<typename It>
+    void insert(uint64_t* /* end() */, It a, It b)
+    {
+        size_t k = size_t(b - a);
+        if (n + k > cap)
+            grow(n + k);
+        for (size_t i = 0; i < k; i++)
+            p[n + i] = a[i];
+        n += k;
+    }
+};
+
+// envdeep2: a set of object addresses, open addressing (the std::unordered_set it replaces
+// allocated a node per object and was the hook's biggest cost after the record itself). The same
+// operations the trace uses: insert (.second: new), erase, count, clear, empty.
+struct ReconPtrSet
+{
+    struct Ins
+    {
+        bool second;
+    };
+    std::vector<uintptr_t> slot; // 0 empty, 1 erased, else an address
+    size_t used = 0;             // addresses
+    size_t dead = 0;             // erased slots
+    static inline size_t hash(uintptr_t k)
+    {
+        uint64_t x = uint64_t(k) >> 3;
+        x *= 0x9E3779B97F4A7C15ull;
+        return size_t(x ^ (x >> 29));
+    }
+    void grow()
+    {
+        std::vector<uintptr_t> old;
+        old.swap(slot);
+        size_t cap = 64;
+        while (cap < (used + 1) * 2)
+            cap <<= 1;
+        slot.assign(cap, 0);
+        dead = 0;
+        size_t m = cap - 1;
+        for (uintptr_t k : old)
+            if (k > 1)
+            {
+                size_t i = hash(k) & m;
+                while (slot[i])
+                    i = (i + 1) & m;
+                slot[i] = k;
+            }
+    }
+    Ins insert(const void* p)
+    {
+        uintptr_t k = uintptr_t(p);
+        if ((used + dead + 1) * 10 >= slot.size() * 7)
+            grow();
+        size_t m = slot.size() - 1, i = hash(k) & m, tomb = SIZE_MAX;
+        for (;;)
+        {
+            uintptr_t v = slot[i];
+            if (v == k)
+                return {false};
+            if (v == 0)
+                break;
+            if (v == 1 && tomb == SIZE_MAX)
+                tomb = i;
+            i = (i + 1) & m;
+        }
+        if (tomb != SIZE_MAX)
+        {
+            i = tomb;
+            dead--;
+        }
+        slot[i] = k;
+        used++;
+        return {true};
+    }
+    size_t find(uintptr_t k) const
+    {
+        if (!used)
+            return SIZE_MAX;
+        size_t m = slot.size() - 1, i = hash(k) & m;
+        for (;;)
+        {
+            uintptr_t v = slot[i];
+            if (v == k)
+                return i;
+            if (v == 0)
+                return SIZE_MAX;
+            i = (i + 1) & m;
+        }
+    }
+    size_t count(const void* p) const
+    {
+        return find(uintptr_t(p)) != SIZE_MAX ? 1 : 0;
+    }
+    size_t erase(const void* p)
+    {
+        size_t i = find(uintptr_t(p));
+        if (i == SIZE_MAX)
+            return 0;
+        slot[i] = 1;
+        used--;
+        dead++;
+        return 1;
+    }
+    bool empty() const
+    {
+        return used == 0;
+    }
+    void clear()
+    {
+        if (used || dead)
+        {
+            // (a big table after a window: start small again)
+            if (slot.size() > 4096)
+                std::vector<uintptr_t>().swap(slot);
+            else
+                std::fill(slot.begin(), slot.end(), 0);
+        }
+        used = dead = 0;
+    }
+};
 
 struct ReconThread
 {
@@ -188,17 +396,18 @@ struct RoveRecon
     uint32_t next_tid = 1;
     uint32_t th_rerun = 0; // threads with ReconThread::rerun set
     uint32_t next_str = 1;
-    std::vector<uint64_t> w;
-    std::vector<uint64_t> sc;  // values of the record being built
-    std::vector<uint64_t> ssc; // values of a snapshot being built
+    ReconWords w;
+    ReconWords sc;  // values of the record being built
+    ReconWords ssc; // values of a snapshot being built
     std::unordered_map<lua_State*, ReconThread> th;
     lua_State* lastL = nullptr;
     ReconThread* lastT = nullptr;
     std::unordered_map<const TString*, uint32_t> strs;
     std::unordered_map<const Proto*, uint32_t> protos;
     std::vector<Proto*> plist;
-    std::unordered_set<const void*> objs;    // functions described, tables / buffers given out
-    std::unordered_set<const void*> snapped; // tables snapshotted (or made in the trace)
+    size_t protos_done = 0; // of plist, described in the stream (spilled: when first seen)
+    ReconPtrSet objs;    // functions described, tables / buffers given out
+    ReconPtrSet snapped; // tables snapshotted (or made in the trace)
     std::vector<ReconRegion> regions;
     std::unordered_map<const void*, uint32_t> starts; // closure / proto -> invocations that could start a region
     uint32_t rcut = 0;
@@ -256,9 +465,12 @@ static void recon_handoff(RoveRecon* R)
 {
     if (!R->spill || R->w.empty())
         return;
-    R->spill(R->spill_ctx, R->w.data(), R->w.size());
-    R->spilled += R->w.size();
-    R->w.clear();
+    size_t nc = 0;
+    uint64_t* q = R->spill(R->spill_ctx, R->w.p, R->w.n, R->w.cap, &nc);
+    R->spilled += R->w.n;
+    R->w.p = q;
+    R->w.cap = q ? nc : 0;
+    R->w.n = 0;
 }
 
 static const size_t U_WRITTEN_CAP = 1 << 16;
@@ -325,6 +537,8 @@ static uint32_t recon_str(RoveRecon* R, TString* ts)
     return id;
 }
 
+static void recon_emit_proto(RoveRecon* R, Proto* p, uint32_t id, bool names_whole);
+
 static uint32_t recon_proto(RoveRecon* R, Proto* p)
 {
     auto it = R->protos.find(p);
@@ -333,7 +547,58 @@ static uint32_t recon_proto(RoveRecon* R, Proto* p)
     uint32_t id = uint32_t(R->plist.size() + 1);
     R->protos.emplace(p, id);
     R->plist.push_back(p);
+    // envdeep2: a spilled stream describes a proto when it is first seen (the reader rebuilds
+    // windows while the script runs, before rove_envlog_recon_take). A PROTO record has no frame
+    // serial, so a region taken back keeps it.
+    if (R->spill)
+    {
+        recon_emit_proto(R, p, id, true);
+        R->protos_done = R->plist.size();
+    }
     return id;
+}
+
+// A proto's record (RK_PROTO: header, line per instruction, locals, upvalue names) and the
+// strings it names. `names_whole`: its names are stored whatever the string budget left (a
+// spilled stream describes a proto mid-run, when the budget may be spent).
+static uint32_t recon_name_str(RoveRecon* R, TString* ts, bool whole)
+{
+    if (!whole || ts->len > 4096)
+        return recon_str(R, ts);
+    size_t keep = R->max_str;
+    if (R->str_used + ts->len > R->max_str)
+        R->max_str = R->str_used + ts->len;
+    uint32_t id = recon_str(R, ts);
+    R->max_str = keep;
+    return id;
+}
+
+static void recon_emit_proto(RoveRecon* R, Proto* p, uint32_t id, bool names_whole)
+{
+    uint32_t name = p->debugname ? recon_name_str(R, p->debugname, names_whole) : 0;
+    uint32_t src = p->source ? recon_name_str(R, p->source, names_whole) : 0;
+    std::vector<uint32_t> lvn(p->sizelocvars), upn(p->sizeupvalues);
+    for (int j = 0; j < p->sizelocvars; j++)
+        lvn[j] = p->locvars[j].varname ? recon_name_str(R, p->locvars[j].varname, names_whole) : 0;
+    for (int j = 0; j < p->sizeupvalues; j++)
+        upn[j] = p->upvalues[j] ? recon_name_str(R, p->upvalues[j], names_whole) : 0;
+    R->w.push_back(RK_PROTO | (uint64_t(id) << 32));
+    R->w.push_back(uint64_t(uint32_t(p->linedefined)) | (uint64_t(p->numparams) << 32) | (uint64_t(p->is_vararg) << 40) | (uint64_t(p->sizeupvalues & 0xff) << 48));
+    R->w.push_back(uint64_t(uint32_t(p->sizecode)) | (uint64_t(uint32_t(p->sizelocvars)) << 32));
+    R->w.push_back(uint64_t(name) | (uint64_t(src) << 32));
+    for (int j = 0; j < p->sizecode; j += 2)
+    {
+        uint64_t a = uint32_t(p->lineinfo ? luaG_getline(p, j) : 0);
+        uint64_t b = (j + 1 < p->sizecode && p->lineinfo) ? uint32_t(luaG_getline(p, j + 1)) : 0;
+        R->w.push_back(a | (b << 32));
+    }
+    for (int j = 0; j < p->sizelocvars; j++)
+    {
+        R->w.push_back(uint64_t(lvn[j]) | (uint64_t(p->locvars[j].reg) << 32));
+        R->w.push_back(uint64_t(uint32_t(p->locvars[j].startpc)) | (uint64_t(uint32_t(p->locvars[j].endpc)) << 32));
+    }
+    for (int j = 0; j < p->sizeupvalues; j++)
+        R->w.push_back(upn[j]);
 }
 
 static_assert(sizeof(TValue) == 16, "the Rust side addresses registers as base + 16 * r");
@@ -387,7 +652,7 @@ static inline uint64_t recon_tag(int tt)
     }
 }
 
-static void recon_val(RoveRecon* R, std::vector<uint64_t>& out, const TValue* o)
+static void recon_val(RoveRecon* R, ReconWords& out, const TValue* o)
 {
     uint64_t a = recon_tag(o->tt);
     uint64_t b = 0;
@@ -442,7 +707,7 @@ static void recon_val(RoveRecon* R, std::vector<uint64_t>& out, const TValue* o)
     out.push_back(b);
 }
 
-static inline void recon_val_num(std::vector<uint64_t>& out, double d)
+static inline void recon_val_num(ReconWords& out, double d)
 {
     uint64_t b;
     memcpy(&b, &d, 8);
@@ -1614,7 +1879,7 @@ extern "C" void rove_envlog_recon_deep(lua_State* L, ReconSpillFn spill, void* c
         R->spill = spill;
         R->spill_ctx = ctx;
         R->chunk_words = size_t(chunk_words);
-        std::vector<uint64_t>().swap(R->w);
+        R->w.release();
         R->w.reserve(R->chunk_words + (size_t(1) << 16));
     }
 }
@@ -1678,34 +1943,9 @@ extern "C" void rove_envlog_recon_take(lua_State* L, RoveReconOut* out)
     R->strs.clear();
     R->str_used = 0;
     R->max_str = 1 << 20;
-    for (size_t i = 0; i < R->plist.size(); i++)
-    {
-        Proto* p = R->plist[i];
-        uint32_t name = p->debugname ? recon_str(R, p->debugname) : 0;
-        uint32_t src = p->source ? recon_str(R, p->source) : 0;
-        std::vector<uint32_t> lvn(p->sizelocvars), upn(p->sizeupvalues);
-        for (int j = 0; j < p->sizelocvars; j++)
-            lvn[j] = p->locvars[j].varname ? recon_str(R, p->locvars[j].varname) : 0;
-        for (int j = 0; j < p->sizeupvalues; j++)
-            upn[j] = p->upvalues[j] ? recon_str(R, p->upvalues[j]) : 0;
-        R->w.push_back(RK_PROTO | (uint64_t(i + 1) << 32));
-        R->w.push_back(uint64_t(uint32_t(p->linedefined)) | (uint64_t(p->numparams) << 32) | (uint64_t(p->is_vararg) << 40) | (uint64_t(p->sizeupvalues & 0xff) << 48));
-        R->w.push_back(uint64_t(uint32_t(p->sizecode)) | (uint64_t(uint32_t(p->sizelocvars)) << 32));
-        R->w.push_back(uint64_t(name) | (uint64_t(src) << 32));
-        for (int j = 0; j < p->sizecode; j += 2)
-        {
-            uint64_t a = uint32_t(p->lineinfo ? luaG_getline(p, j) : 0);
-            uint64_t b = (j + 1 < p->sizecode && p->lineinfo) ? uint32_t(luaG_getline(p, j + 1)) : 0;
-            R->w.push_back(a | (b << 32));
-        }
-        for (int j = 0; j < p->sizelocvars; j++)
-        {
-            R->w.push_back(uint64_t(lvn[j]) | (uint64_t(p->locvars[j].reg) << 32));
-            R->w.push_back(uint64_t(uint32_t(p->locvars[j].startpc)) | (uint64_t(uint32_t(p->locvars[j].endpc)) << 32));
-        }
-        for (int j = 0; j < p->sizeupvalues; j++)
-            R->w.push_back(upn[j]);
-    }
+    for (size_t i = R->protos_done; i < R->plist.size(); i++)
+        recon_emit_proto(R, R->plist[i], uint32_t(i + 1), false);
+    R->protos_done = R->plist.size();
     if (R->spill)
         recon_handoff(R); // all of it is on the Rust side now
     out->w = R->w.data();

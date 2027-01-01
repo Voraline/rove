@@ -809,7 +809,8 @@ pub(crate) fn finish(lua: &Lua, run: &mut Run) {
     log.recon_note = note;
     log.recon_report = report;
     log.recon_hint = hint;
-    if log.total == 0 && log.buffers.is_empty() && log.findings.is_empty() && log.counted.is_empty() && log.recon.is_empty() {
+    // (envdeep2: a deep trace still rebuilding on its own thread fills its part in later)
+    if log.total == 0 && log.buffers.is_empty() && log.findings.is_empty() && log.counted.is_empty() && log.recon.is_empty() && !super::recon::job_pending(&run.opts.run) {
         // Nothing went through the data trace: no section, no summary field.
         return;
     }

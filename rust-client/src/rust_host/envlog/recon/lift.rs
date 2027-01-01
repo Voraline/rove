@@ -4,7 +4,7 @@
 //! the parameters folds to the constant it was (except arithmetic feeding the
 //! data, kept as structure: round counters, key schedule indexes, sums);
 //! tables indexed by data stay ordered reads and writes (memory).
-use std::collections::{HashMap, HashSet};
+use super::{HashMap, HashSet};
 
 use super::graph::{arith, Graph, NodeId, Val, K, NONE, T_FN, T_STR, T_TABLE};
 
@@ -197,9 +197,9 @@ pub struct Index {
 
 impl Index {
     pub fn new(g: &Graph) -> Index {
-        let mut writes: HashMap<u32, Vec<NodeId>> = HashMap::new();
-        let mut created = HashSet::new();
-        let mut touches: HashMap<u32, Vec<NodeId>> = HashMap::new();
+        let mut writes: HashMap<u32, Vec<NodeId>> = HashMap::default();
+        let mut created = HashSet::default();
+        let mut touches: HashMap<u32, Vec<NodeId>> = HashMap::default();
         for (i, n) in g.nodes.iter().enumerate() {
             if n.kind == K::TWrite || n.kind == K::TRead {
                 touches.entry(n.x).or_default().push(i as NodeId);
@@ -210,7 +210,7 @@ impl Index {
                 created.insert(n.val.bits as u32);
             }
         }
-        let mut call_frame = HashMap::new();
+        let mut call_frame = HashMap::default();
         let mut children = vec![Vec::new(); g.frames.len()];
         for (i, f) in g.frames.iter().enumerate() {
             if f.call != NONE {
@@ -274,7 +274,7 @@ impl Index {
 
 /// The frames of an invocation's extent: 1 inlined, 2 a helper call (its frame), 0 outside.
 fn extent(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>) -> HashMap<u32, u8> {
-    let mut st = HashMap::new();
+    let mut st = HashMap::default();
     st.insert(root, 1u8);
     let mut stack = vec![root];
     while let Some(f) = stack.pop() {
@@ -345,7 +345,7 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
     let idx = |n: NodeId| (n - first) as usize;
 
     // States: upvalue locations written inside.
-    let mut state_locs: HashSet<u32> = HashSet::new();
+    let mut state_locs: HashSet<u32> = HashSet::default();
     for n in range.clone() {
         let nd = &g.nodes[n];
         if nd.kind == K::UpvalWrite && st.get(&nd.frame).copied() == Some(1) {
@@ -363,18 +363,18 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
         })
         .collect();
 
-    let mut memory: HashSet<u32> = HashSet::new();
+    let mut memory: HashSet<u32> = HashSet::default();
     let mut canon = vec![NONE; len];
     let mut taint = vec![false; len];
     // Tables read out of data tables (rk[r]): tid -> the read that gave it.
-    let mut derived: HashMap<u32, NodeId> = HashMap::new();
+    let mut derived: HashMap<u32, NodeId> = HashMap::default();
     let vm = VMFLOW.with(|v| v.get());
     for _pass in 0..4 {
         if super::over() {
             return None;
         }
         derived.clear();
-        let mut new_memory: HashSet<u32> = HashSet::new();
+        let mut new_memory: HashSet<u32> = HashSet::default();
         let mut tainted_tables: HashSet<u32> = param_tables.keys().copied().collect();
         for n in range.clone() {
             let n = n as NodeId;
@@ -529,7 +529,7 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
             work.push(c);
         }
     }
-    let mut table_needed: HashSet<u32> = HashSet::new();
+    let mut table_needed: HashSet<u32> = HashSet::default();
     for r in &rets {
         let v = g.node(*r).val;
         if v.tt == T_TABLE {
@@ -558,7 +558,7 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
     }
     // Sites reading a captured table at a computed index (k[bit32.band(sum, 3) + 1]): a key
     // schedule, kept as code. (A VM's constant reads, K[-(-8)], are one op deep: folded.)
-    let mut key_sites: HashSet<(u32, u32)> = HashSet::new();
+    let mut key_sites: HashSet<(u32, u32)> = HashSet::default();
     for n in range.clone() {
         let nd = &g.nodes[n];
         if nd.kind != K::TRead || st.get(&nd.frame).copied() != Some(1) || taint[idx(n as NodeId)] || memory.contains(&nd.x) {
@@ -610,15 +610,15 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
         }
     }
     // The writes and makings of each table inside (one pass).
-    let mut by_table: HashMap<u32, Vec<NodeId>> = HashMap::new();
+    let mut by_table: HashMap<u32, Vec<NodeId>> = HashMap::default();
     for n in range.clone() {
         let nd = &g.nodes[n];
         if (nd.kind == K::TWrite || nd.kind == K::TNew) && st.get(&nd.frame).copied() == Some(1) {
             by_table.entry(nd.x).or_default().push(n as NodeId);
         }
     }
-    let mut seen_tables_done: HashSet<u32> = HashSet::new();
-    let mut stored: HashSet<u32> = HashSet::new();
+    let mut seen_tables_done: HashSet<u32> = HashSet::default();
+    let mut stored: HashSet<u32> = HashSet::default();
     loop {
         while let Some(n) = work.pop() {
             let i = idx(n);
@@ -737,7 +737,7 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
     }
 
     // The results of each call inside (one pass).
-    let mut res_of: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut res_of: HashMap<NodeId, Vec<NodeId>> = HashMap::default();
     for n in range.clone() {
         let nd = &g.nodes[n];
         if nd.kind == K::Res {
@@ -749,9 +749,9 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
     }
     // Statements.
     let mut stmts: Vec<Stmt> = Vec::new();
-    let mut stmt_of: HashMap<NodeId, u32> = HashMap::new();
-    let mut tables: HashMap<u32, TabOrigin> = HashMap::new();
-    let mut table_names: HashMap<u32, String> = HashMap::new();
+    let mut stmt_of: HashMap<NodeId, u32> = HashMap::default();
+    let mut tables: HashMap<u32, TabOrigin> = HashMap::default();
+    let mut table_names: HashMap<u32, String> = HashMap::default();
     let mut opaque: Vec<String> = Vec::new();
     let mut states: Vec<(u32, Val)> = Vec::new();
     let mut score = 0u32;
@@ -998,7 +998,7 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
         }
     }
     // Loop variable names for operands that were a loop's index.
-    let mut hints: HashMap<u32, String> = HashMap::new();
+    let mut hints: HashMap<u32, String> = HashMap::default();
     for (t, s) in stmts.iter().enumerate() {
         let raw = g.args_of(s.node);
         let off = if g.node(s.node).kind == K::Call { 1 } else { 0 };
@@ -1051,7 +1051,7 @@ fn table_escapes(g: &Graph, t: u32, rets: &[NodeId]) -> bool {
 /// A table made inside whose contents something needed reads as a whole
 /// (table.concat, unpack, #t): its writes are data.
 fn tables_used_whole(g: &Graph, canon: &[NodeId], needed: &[bool], first: NodeId, st: &HashMap<u32, u8>) -> HashSet<u32> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for (i, &c) in canon.iter().enumerate() {
         if c == NONE || !needed[i] {
             continue;

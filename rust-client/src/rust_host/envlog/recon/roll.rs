@@ -6,7 +6,7 @@
 //! of the constants each iteration used. Outermost first (the longest
 //! coverage), then inside each body. A loop whose operands do not fit stays
 //! unrolled: the code is longer, never wrong.
-use std::collections::HashMap;
+use super::HashMap;
 
 use super::graph::{Val, T_NUM};
 use super::lift::{Ex, Lifted, SK};
@@ -102,7 +102,7 @@ pub fn roll(lf: &Lifted) -> Rolled {
     let n = lf.stmts.len();
     // A data branch that went both ways in this call (not a while loop's test): the same op
     // either way, so the iterations line up (the way it went is read by `Sel`).
-    let mut ways: HashMap<(u32, u32), u8> = HashMap::new();
+    let mut ways: HashMap<(u32, u32), u8> = HashMap::default();
     for s in &lf.stmts {
         if s.k == SK::Guard && s.aux != 2 && !s.wloop {
             *ways.entry((s.proto, s.pc)).or_insert(0) |= 1 << s.aux;
@@ -296,7 +296,7 @@ impl<'a> Ctx<'a> {
         let end = s0 + p * c;
         let inside = |t: u32| t >= s0 && t < end;
         let mut tpl = Vec::new();
-        let mut carried: HashMap<u32, Carry> = HashMap::new();
+        let mut carried: HashMap<u32, Carry> = HashMap::default();
         let mut set_init = |carried: &mut HashMap<u32, Carry>, t: u32, m: u32, g: Gx| -> bool {
             let e = carried.entry(t).or_default();
             if e.init.len() < m as usize {
@@ -436,7 +436,7 @@ impl<'a> Ctx<'a> {
         }
         // References from outside the loop into it: the last iterations only.
         let mut rew = Vec::new();
-        let mut need_depth: HashMap<u32, u32> = HashMap::new();
+        let mut need_depth: HashMap<u32, u32> = HashMap::default();
         let mut fix = |g: &Gx, need_depth: &mut HashMap<u32, u32>| -> Result<Option<Gx>, ()> {
             match g {
                 Gx::Ref(t, r) if inside(*t) => {

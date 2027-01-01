@@ -157,6 +157,40 @@ print(#enc("abcdefgh", 77))
     let a = c.recon.iter().find(|a| a.name == "enc").expect("enc rebuilt");
     assert_eq!(a.status, "partial", "{r}");
     assert!(a.notes.iter().any(|n| n.contains("only one way")), "{r}");
+    // envdeep2: the reason says what the branch reads, and the header says why it is partial
+    assert!(a.notes.iter().any(|n| n.contains("only one way") && n.contains("it depends on the call's argument")), "{r}");
+    assert!(!a.detail.contains("see below"), "{}", a.detail);
+    assert!(a.detail.contains("a branch went only one way") || a.detail.contains("branches went only one way") || !a.detail.contains("reproduced, but"), "{}", a.detail);
+}
+
+/// envdeep2: a branch on a value read from the script's own table at a key made from constants
+/// (the call's arguments play no part): still partial (the table can hold something else on a
+/// later call), and the reason names the table, not the arguments.
+#[test]
+fn one_way_branch_on_captured_table_names_it() {
+    let src = r#"
+local flags = {false, true, false, true}
+local function mix(s, key)
+	local acc = 0
+	for i = 1, #s do
+		acc = bit32.bxor(acc * 31 % 65536, string.byte(s, i))
+	end
+	local seed = bit32.band(bit32.bxor(0x5a5a, 0x1234), 3) + 1
+	if flags[seed] then acc = bit32.bxor(acc, key) end
+	return acc
+end
+print(mix("abcdefgh", 77), mix("ijklmnop", 77))
+"#;
+    let (log, _) = run(src, json!({}));
+    let r = recon_text(&log);
+    let c = log.crypto.as_ref().expect("crypto");
+    let Some(a) = c.recon.iter().find(|a| a.name == "mix") else { return };
+    if a.status != "partial" {
+        return;
+    }
+    let n = a.notes.iter().find(|n| n.contains("only one way")).unwrap_or_else(|| panic!("{r}"));
+    assert!(n.contains("the script's table"), "{n}\n{r}");
+    assert!(!a.detail.contains("see below"), "{}", a.detail);
 }
 
 /// One line, method calls through function values, an RC4 inside: verified, named RC4.

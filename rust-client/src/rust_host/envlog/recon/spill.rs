@@ -8,10 +8,10 @@
 //! the frames stay in memory (at most MEM_BYTES); past that the trace's tail is lost, and the
 //! report says why. Without a directory of the run (the desktop app), the system's temp dir.
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Words per chunk (4 MiB).
 pub(crate) const CHUNK_WORDS: u64 = 1 << 19;
@@ -41,6 +41,7 @@ struct Sink {
     file: Option<File>,
     /// The disk's free space was checked at (bytes written then): again every 64 MiB.
     checked_at: u64,
+    #[allow(dead_code)]
     mem: Vec<u8>,
 }
 
@@ -71,20 +72,39 @@ pub(crate) struct Side {
     pub windows: u32,
     /// RCUT records: (root proto, why, ops), for the notes without building every window.
     pub rcuts: Vec<(u32, u8, u64)>,
+    /// envdeep2: the newest region while it can still be taken back (its root's serial and the
+    /// stream position of its ENTER): records from there on are not final yet.
+    open_root: Option<(u32, u64)>,
 }
 
 impl Side {
-    fn scan(&mut self, w: &[u64]) {
+    /// Scans whole records; `base`: the stream position (words) of `w[0]`.
+    fn scan(&mut self, w: &[u64], base: u64) {
         let mut i = 0usize;
         while i < w.len() {
             let Some(n) = rec_len(w, i) else { break };
             let end = (i + n).min(w.len());
             match (w[i] & 0xff) as u8 {
                 4 | 8 => self.dict.extend_from_slice(&w[i..end]),
-                1 if i + 1 < w.len() => self.enters.push(((w[i + 1] & 0xffff_ffff) as u32, (w[i + 1] >> 32) as u32)),
+                1 if i + 1 < w.len() => {
+                    let (serial, parent) = ((w[i + 1] & 0xffff_ffff) as u32, (w[i + 1] >> 32) as u32);
+                    self.enters.push((serial, parent));
+                    if parent == 0 {
+                        // A new region: the one before can no longer be taken back.
+                        self.open_root = Some((serial, base + i as u64));
+                    }
+                }
+                11 if i + 1 < w.len() => {
+                    if self.open_root.is_some_and(|(s, _)| s == (w[i + 1] & 0xffff_ffff) as u32) {
+                        self.open_root = None; // its root returned
+                    }
+                }
                 14 if i + 3 < w.len() => {
                     if (w[i] >> 16) & 1 != 0 {
                         self.rolled.push(w[i + 1] as u32);
+                    }
+                    if self.open_root.is_some_and(|(s, _)| s == w[i + 1] as u32) {
+                        self.open_root = None; // cut: it records nothing more
                     }
                     self.rcuts.push((w[i + 3] as u32, ((w[i] >> 8) & 0xff) as u8, w[i + 2]));
                 }
@@ -96,16 +116,94 @@ impl Side {
     }
 }
 
+/// envdeep2: where a frame is (the file, or memory once the disk is not used).
+pub(crate) enum At {
+    File(u64, u32),
+    Mem(Arc<Vec<u8>>),
+}
+
+pub(crate) struct Frame {
+    pub at: At,
+    pub words: u32,
+    /// The stream position (words) of its first word.
+    pub start: u64,
+}
+
+/// envdeep2: the frames written so far and what the writer read in them, for a reader that
+/// rebuilds while the script runs.
+#[derive(Default)]
+pub(crate) struct LiveState {
+    pub frames: Vec<Frame>,
+    pub side: Side,
+    /// Words in the frames.
+    pub words: u64,
+    /// Records before this stream position are final (no region that can still be taken back).
+    pub safe: u64,
+    /// The writer is done: every frame is final.
+    pub ended: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Live {
+    pub st: Mutex<LiveState>,
+    pub cv: Condvar,
+}
+
+impl Live {
+    fn publish(&self, f: impl FnOnce(&mut LiveState)) {
+        let mut st = self.st.lock().unwrap();
+        f(&mut st);
+        drop(st);
+        self.cv.notify_all();
+    }
+}
+
+/// A chunk of the stream in the engine's own buffer (C malloc; freed with C free). envdeep2: the
+/// engine hands its buffer over and takes an empty one back, no copy on the Lua thread.
+pub(crate) struct Chunk {
+    p: *mut u64,
+    n: usize,
+    cap: usize,
+}
+
+// (owned: only one thread holds it at a time)
+unsafe impl Send for Chunk {}
+
+impl Chunk {
+    fn alloc(cap: usize) -> Option<Chunk> {
+        let p = unsafe { libc::malloc(cap.max(1) * 8) } as *mut u64;
+        (!p.is_null()).then_some(Chunk { p, n: 0, cap })
+    }
+    fn words(&self) -> &[u64] {
+        if self.p.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(self.p, self.n) } }
+    }
+    fn len(&self) -> usize {
+        self.n
+    }
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if !self.p.is_null() {
+            unsafe { libc::free(self.p as *mut libc::c_void) };
+        }
+    }
+}
+
+/// Chunk buffers handed back by the writer (the copy on the Lua thread reuses resident memory:
+/// a fresh 4 MiB buffer a chunk cost a page fault every 4 KiB, about a second on the OB test).
+const POOL: usize = 4;
+
 pub(crate) struct DeepSpill {
-    tx: Option<SyncSender<Vec<u64>>>,
-    th: Option<std::thread::JoinHandle<(Sink, Side)>>,
+    tx: Option<SyncSender<Chunk>>,
+    th: Option<std::thread::JoinHandle<Sink>>,
     /// The file's name while it is in the directory (not unix: removed at the end).
     pub path: Option<PathBuf>,
     pub stats: Arc<Mutex<Stats>>,
-    /// The file handle (from the start; the writer's handle may be dropped when the disk fills).
-    file: Option<File>,
-    mem: Option<Vec<u8>>,
-    pub side: Side,
+    /// The file handle for reading (from the start; the writer's handle may be dropped when the disk fills).
+    file: Option<Arc<File>>,
+    pub live: Arc<Live>,
+    pool: Arc<Mutex<Vec<Chunk>>>,
 }
 
 impl DeepSpill {
@@ -143,36 +241,52 @@ impl DeepSpill {
         let sink = Sink { file, checked_at: 0, mem: Vec::new() };
         let stats = Arc::new(Mutex::new(Stats { error: note, ..Stats::default() }));
         let st = stats.clone();
+        let live = Arc::new(Live::default());
+        let lv = live.clone();
+        let pool: Arc<Mutex<Vec<Chunk>>> = Arc::new(Mutex::new(Vec::new()));
+        let pl = pool.clone();
         // Two chunks may wait (the backpressure: the script waits rather than the memory grows).
-        let (tx, rx): (SyncSender<Vec<u64>>, Receiver<Vec<u64>>) = sync_channel(2);
+        let (tx, rx): (SyncSender<Chunk>, Receiver<Chunk>) = sync_channel(2);
         let th = std::thread::Builder::new()
             .name("envrecon-spill".into())
             .spawn(move || {
                 let mut sink = sink;
                 let dirp = dirp;
-                let mut side = Side::default();
+                let mut zc = zstd::bulk::Compressor::new(1).ok();
+                let mut at = 0u64; // the stream position of the next chunk
                 for w in rx {
-                    side.scan(&w);
-                    let bytes = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 8) };
-                    let mut s = st.lock().unwrap();
-                    if s.lost {
+                    let done = |w: Chunk| {
+                        let mut p = pl.lock().unwrap();
+                        if p.len() < POOL {
+                            p.push(w);
+                        }
+                    };
+                    if st.lock().unwrap().lost {
+                        done(w);
                         continue;
                     }
-                    drop(s);
-                    let z = match zstd::bulk::compress(bytes, 1) {
-                        Ok(z) => z,
-                        Err(e) => {
+                    let bytes = unsafe { std::slice::from_raw_parts(w.words().as_ptr() as *const u8, w.len() * 8) };
+                    let z = match zc.as_mut().map(|c| c.compress(bytes)) {
+                        Some(Ok(z)) => z,
+                        other => {
                             let mut s = st.lock().unwrap();
                             s.lost = true;
-                            s.error.get_or_insert(e.to_string());
+                            s.error.get_or_insert(match other {
+                                Some(Err(e)) => e.to_string(),
+                                _ => "the compressor could not be made".into(),
+                            });
+                            drop(s);
+                            done(w);
                             continue;
                         }
                     };
                     let n = z.len() as u64 + 8;
-                    s = st.lock().unwrap();
+                    let mut s = st.lock().unwrap();
                     if s.bytes + n > MAX_BYTES {
                         s.lost = true;
                         s.error.get_or_insert(format!("past {} MB of compressed records", MAX_BYTES >> 20));
+                        drop(s);
+                        done(w);
                         continue;
                     }
                     let file_bytes = s.bytes - s.mem_bytes;
@@ -191,6 +305,7 @@ impl DeepSpill {
                         }
                     }
                     let mut to_mem = sink.file.is_none();
+                    let mut loc: Option<At> = None;
                     if let Some(f) = sink.file.as_mut() {
                         let mut fr = Vec::with_capacity(z.len() + 8);
                         fr.extend_from_slice(&head);
@@ -201,45 +316,81 @@ impl DeepSpill {
                             sink.file = None;
                             st.lock().unwrap().error.get_or_insert(format!("writing the records failed ({e})"));
                             to_mem = true;
+                        } else {
+                            loc = Some(At::File(file_bytes + 8, z.len() as u32));
                         }
                     }
                     let mut s = st.lock().unwrap();
                     if to_mem {
                         if s.mem_bytes + n > MEM_BYTES {
                             s.lost = true;
+                            drop(s);
+                            done(w);
                             continue;
                         }
-                        sink.mem.extend_from_slice(&head);
-                        sink.mem.extend_from_slice(&z);
                         s.mem_bytes += n;
+                        loc = Some(At::Mem(Arc::new(z)));
                     }
                     s.chunks += 1;
                     s.words += w.len() as u64;
                     s.bytes += n;
+                    drop(s);
+                    if let Some(loc) = loc {
+                        let words = w.len() as u32;
+                        lv.publish(|l| {
+                            l.side.scan(w.words(), at);
+                            l.frames.push(Frame { at: loc, words, start: at });
+                            l.words = at + words as u64;
+                            l.safe = l.side.open_root.map_or(l.words, |(_, p)| p);
+                        });
+                        at += words as u64;
+                    }
+                    done(w);
                 }
-                (sink, side)
+                lv.publish(|l| {
+                    l.ended = true;
+                    l.safe = l.words;
+                });
+                sink
             })
             .ok()?;
-        Some(Box::new(DeepSpill { tx: Some(tx), th: Some(th), path, stats, file: rfile, mem: None, side: Side::default() }))
+        Some(Box::new(DeepSpill { tx: Some(tx), th: Some(th), path, stats, file: rfile.map(Arc::new), live, pool }))
     }
 
     /// Waits for every chunk handed over to be written.
     pub(crate) fn finish(&mut self) {
         drop(self.tx.take());
         if let Some(t) = self.th.take() {
-            if let Ok((sink, side)) = t.join() {
+            if let Ok(sink) = t.join() {
                 drop(sink.file);
-                self.mem = Some(sink.mem);
-                self.side = side;
             }
+        }
+        // (a writer that never ran: the reader must not wait for it)
+        self.live.publish(|l| {
+            l.ended = true;
+            l.safe = l.words;
+        });
+        // the spare chunk buffers (4 MiB each) are not needed any more
+        if let Ok(mut p) = self.pool.lock() {
+            p.clear();
         }
     }
 
+    /// A reader of the frames, live (it waits for frames the writer has not written yet).
+    pub(crate) fn live_reader(&self) -> LiveReader {
+        LiveReader { live: self.live.clone(), file: self.file.clone(), dec: zstd::bulk::Decompressor::new().ok(), stats: self.stats.clone() }
+    }
+
     /// The chunks, in order (after `finish`).
-    pub(crate) fn reader(&mut self) -> Option<Chunks> {
-        let file = self.file.take().and_then(|mut f| f.seek(SeekFrom::Start(0)).ok().map(|_| BufReader::with_capacity(1 << 20, f)));
-        let mem = self.mem.take().unwrap_or_default();
-        Some(Chunks { file, mem: Src(mem, 0) })
+    #[cfg(test)]
+    pub(crate) fn reader(&mut self) -> Option<impl Iterator<Item = Vec<u64>>> {
+        let mut rd = self.live_reader();
+        let mut i = 0usize;
+        Some(std::iter::from_fn(move || {
+            let w = rd.frame(i)?;
+            i += 1;
+            Some(w)
+        }))
     }
 
     /// The records are no longer needed: the file goes (its handle, and its name if it has one).
@@ -258,71 +409,141 @@ impl Drop for DeepSpill {
     }
 }
 
-struct Src(Vec<u8>, usize);
-
-/// The frames of the file (up to its last whole one), then those kept in memory.
-pub(crate) struct Chunks {
-    file: Option<BufReader<File>>,
-    mem: Src,
+#[cfg(unix)]
+fn read_at(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    f.read_exact_at(buf, off)
 }
-
-impl Chunks {
-    fn file_frame(f: &mut BufReader<File>, head: &mut [u8; 8]) -> Option<Vec<u8>> {
-        f.read_exact(head).ok()?;
-        let n = u32::from_le_bytes(head[..4].try_into().ok()?) as usize;
-        if n > (64 << 20) {
-            return None;
+#[cfg(windows)]
+fn read_at(f: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = f.seek_read(buf, off)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
-        let mut z = vec![0u8; n];
-        f.read_exact(&mut z).ok()?;
-        Some(z)
+        buf = &mut buf[n..];
+        off += n as u64;
     }
+    Ok(())
+}
+#[cfg(not(any(unix, windows)))]
+fn read_at(_f: &File, _buf: &mut [u8], _off: u64) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
-impl Iterator for Chunks {
-    type Item = Vec<u64>;
-    fn next(&mut self) -> Option<Vec<u64>> {
-        let mut head = [0u8; 8];
-        let from_file = self.file.as_mut().and_then(|f| Self::file_frame(f, &mut head));
-        let z: Vec<u8> = match from_file {
-            Some(z) => z,
-            None => {
-                self.file = None;
-                let Src(m, at) = &mut self.mem;
-                if *at + 8 > m.len() {
-                    return None;
+/// envdeep2: reads frames by index from the file or memory (positioned reads: the writer
+/// appends through its own handle meanwhile).
+pub(crate) struct LiveReader {
+    pub live: Arc<Live>,
+    file: Option<Arc<File>>,
+    dec: Option<zstd::bulk::Decompressor<'static>>,
+    stats: Arc<Mutex<Stats>>,
+}
+
+impl LiveReader {
+    /// (lost, compressed bytes, words, of the bytes in memory, why records went to memory or were lost)
+    pub(crate) fn stats(&self) -> (bool, u64, u64, u64, Option<String>) {
+        let s = self.stats.lock().unwrap();
+        (s.lost, s.bytes, s.words, s.mem_bytes, s.error.clone())
+    }
+
+    /// Frame `i` decompressed (None: not written, or unreadable).
+    pub(crate) fn frame(&mut self, i: usize) -> Option<Vec<u64>> {
+        let (z, words): (Vec<u8>, usize) = {
+            let st = self.live.st.lock().unwrap();
+            let f = st.frames.get(i)?;
+            match &f.at {
+                At::Mem(m) => (m.as_ref().clone(), f.words as usize),
+                At::File(off, n) => {
+                    let (off, n, words) = (*off, *n as usize, f.words as usize);
+                    drop(st);
+                    let mut z = vec![0u8; n];
+                    read_at(self.file.as_deref()?, &mut z, off).ok()?;
+                    (z, words)
                 }
-                head.copy_from_slice(&m[*at..*at + 8]);
-                let n = u32::from_le_bytes(head[..4].try_into().ok()?) as usize;
-                if *at + 8 + n > m.len() {
-                    return None;
-                }
-                let z = m[*at + 8..*at + 8 + n].to_vec();
-                *at += 8 + n;
-                z
             }
         };
-        let words = u32::from_le_bytes(head[4..].try_into().ok()?) as usize;
-        let b = zstd::bulk::decompress(&z, words * 8).ok()?;
-        if b.len() != words * 8 {
-            return None;
-        }
         let mut w = vec![0u64; words];
-        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), w.as_mut_ptr() as *mut u8, words * 8) };
-        Some(w)
+        let out = unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr() as *mut u8, words * 8) };
+        let n = match self.dec.as_mut() {
+            Some(d) => d.decompress_to_buffer(&z, out).ok()?,
+            None => {
+                let b = zstd::bulk::decompress(&z, words * 8).ok()?;
+                let k = b.len().min(out.len());
+                out[..k].copy_from_slice(&b[..k]);
+                b.len()
+            }
+        };
+        (n == words * 8).then_some(w)
+    }
+
+    /// Waits until frame `i` is written and its records up to its end are final, or the
+    /// writer is done. Some((frame's start, its words, the final position)); None: no such frame
+    /// will come.
+    pub(crate) fn wait(&self, i: usize, cancel: &dyn Fn() -> bool) -> Option<(u64, u32, u64)> {
+        let mut st = self.live.st.lock().unwrap();
+        loop {
+            if let Some(f) = st.frames.get(i) {
+                // (a frame is taken as soon as some of it is final: the reader stops at `safe`)
+                if st.ended || st.safe > f.start {
+                    return Some((f.start, f.words, st.safe));
+                }
+            } else if st.ended {
+                return None;
+            }
+            if cancel() {
+                return st.frames.get(i).map(|f| (f.start, f.words, st.safe));
+            }
+            st = self.live.cv.wait_timeout(st, std::time::Duration::from_millis(100)).unwrap().0;
+        }
+    }
+
+    /// The final position now (without waiting), and whether the writer is done.
+    pub(crate) fn safe(&self) -> (u64, bool) {
+        let st = self.live.st.lock().unwrap();
+        (st.safe, st.ended)
     }
 }
 
-/// The engine's chunk callback (on the Lua thread: copies, sends, no Lua).
-pub(crate) unsafe extern "C" fn on_chunk(ctx: *mut std::ffi::c_void, w: *const u64, n: usize) {
+/// The engine's chunk callback (on the Lua thread: takes the buffer, sends it, hands back an
+/// empty one from the pool; no Lua, no copy).
+pub(crate) unsafe extern "C" fn on_chunk(ctx: *mut std::ffi::c_void, w: *mut u64, n: usize, cap: usize, new_cap: *mut usize) -> *mut u64 {
+    let keep = |p: *mut u64, c: usize| {
+        if !new_cap.is_null() {
+            unsafe { *new_cap = c };
+        }
+        p
+    };
     if ctx.is_null() || w.is_null() || n == 0 {
-        return;
+        return keep(w, cap);
     }
     let sp = unsafe { &*(ctx as *const DeepSpill) };
-    let v = unsafe { std::slice::from_raw_parts(w, n) }.to_vec();
-    if let Some(tx) = &sp.tx {
-        let _ = tx.send(v);
-    }
+    let Some(tx) = &sp.tx else { return keep(w, cap) };
+    // the replacement first: without one the engine keeps its buffer (the chunk is dropped:
+    // counted lost, like a full disk)
+    let fresh = sp.pool.lock().ok().and_then(|mut p| p.pop()).filter(|c| c.cap >= cap).or_else(|| Chunk::alloc(cap));
+    let Some(mut fresh) = fresh else {
+        sp.stats.lock().unwrap().lost = true;
+        return keep(w, cap);
+    };
+    let _ = tx.send(Chunk { p: w, n, cap });
+    let (p, c) = (fresh.p, fresh.cap);
+    fresh.p = std::ptr::null_mut();
+    keep(p, c)
+}
+
+/// Hands a copy of `w` over as the engine would (tests).
+#[cfg(test)]
+pub(crate) unsafe fn on_chunk_copy(ctx: *mut std::ffi::c_void, w: &[u64]) {
+    let mut c = Chunk::alloc(w.len()).unwrap();
+    unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), c.p, w.len()) };
+    c.n = w.len();
+    let (p, cap) = (c.p, c.cap);
+    c.p = std::ptr::null_mut();
+    let mut nc = 0usize;
+    let back = unsafe { on_chunk(ctx, p, w.len(), cap, &mut nc) };
+    drop(Chunk { p: back, n: 0, cap: nc });
 }
 
 /// Words of the record at `i` (kinds of vm_envlog_recon.h), or None (not a record).
@@ -392,8 +613,8 @@ mod tests {
         let a = chunk(1000);
         let b = chunk(3000);
         unsafe {
-            on_chunk(ctx, a.as_ptr(), a.len());
-            on_chunk(ctx, b.as_ptr(), b.len());
+            on_chunk_copy(ctx, &a);
+            on_chunk_copy(ctx, &b);
         }
         sp.finish();
         // (unix: unlinked at once; whatever the disk had free, nothing is left in the directory)
@@ -414,7 +635,7 @@ mod tests {
         let mut sp = DeepSpill::open(None, "t").unwrap();
         let ctx = &*sp as *const DeepSpill as *mut std::ffi::c_void;
         let a = chunk(500);
-        unsafe { on_chunk(ctx, a.as_ptr(), a.len()) };
+        unsafe { on_chunk_copy(ctx, &a) };
         sp.finish();
         let (mem, all) = {
             let st = sp.stats.lock().unwrap();

@@ -43,7 +43,7 @@ pub fn merge(texts: &[FnText]) -> Option<FnText> {
     let mut branches = Vec::new();
     for g in &guards {
         let line = g.line.checked_sub(1).and_then(|i| lines.get(i)).and_then(|l| l.trim_start().strip_prefix("-- branch (L")).and_then(|r| r.split(')').next()).and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
-        branches.push((line, g.cond.clone()));
+        branches.push((line, super::emit::branch_text(&g.cond, &g.why)));
     }
     let mut out = FnText { lines, branches, guards, ..first.clone() };
     for t in &texts[1..] {

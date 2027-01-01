@@ -4,7 +4,7 @@
 //! upvalue or table slot it came through, never by an equal number). A read
 //! whose shadow does not hold the value the VM saw becomes a leaf with that
 //! value: provenance never claims a value the script did not have.
-use std::collections::HashMap;
+use super::HashMap;
 
 pub type NodeId = u32;
 pub const NONE: u32 = u32::MAX;

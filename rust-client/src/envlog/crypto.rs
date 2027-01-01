@@ -454,7 +454,7 @@ pub fn val_text(v: &TVal, max: usize) -> String {
                 budget -= t.len();
                 parts.push(if i == 0 && *zero { format!("[0] = {t}") } else { t });
             }
-            let more = (*asize as usize).saturating_sub(arr.len() - *zero as usize);
+            let more = (*asize as usize).saturating_sub(arr.len().wrapping_sub(*zero as usize));
             if more > 0 && parts.last().is_none_or(|p| p != "…") {
                 parts.push(format!("… {more} more"));
             }

@@ -2,7 +2,7 @@
 //! debug info where it has some, single-use temporaries inlined, loops with
 //! their index, loop-carried variables updated together at the end of the
 //! body (`left, right = right, bit32.bxor(left, mix(right, round))`).
-use std::collections::{HashMap, HashSet};
+use super::{HashMap, HashSet};
 
 use super::graph::{arith, lop, Graph, NodeId, Val, K, NONE, T_BOOL, T_NIL, T_NUM, T_STR};
 use super::lift::{Ex, Lifted, TabOrigin, SK};
@@ -24,7 +24,7 @@ pub struct Names {
 
 impl Names {
     pub fn new() -> Names {
-        let mut used = HashSet::new();
+        let mut used = HashSet::default();
         for k in [
             "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then",
             "true", "until", "while", "continue", "bit32", "string", "table", "math", "buffer", "utf8", "print", "assert", "error", "select", "type",
@@ -32,7 +32,7 @@ impl Names {
         ] {
             used.insert(k.to_string());
         }
-        Names { tables: HashMap::new(), states: HashMap::new(), helpers: Vec::new(), helper_pure: Vec::new(), used, consts: Vec::new(), next: HashMap::new() }
+        Names { tables: HashMap::default(), states: HashMap::default(), helpers: Vec::new(), helper_pure: Vec::new(), used, consts: Vec::new(), next: HashMap::default() }
     }
     pub fn fresh(&mut self, base: &str) -> String {
         let base = sanitize(base);
@@ -175,6 +175,8 @@ pub struct GuardLine {
     /// The condition on the recorded path, and the other way's.
     pub cond: String,
     pub other: String,
+    /// What the condition's data comes from, for the partial note (envdeep2).
+    pub why: String,
 }
 
 struct Em<'a> {
@@ -216,12 +218,12 @@ pub fn emit_fn(g: &Graph, lf: &Lifted, rl: &Rolled, nm: &mut Names, name: &str, 
         rl,
         nm,
         params: param_names,
-        var: HashMap::new(),
-        inl: HashSet::new(),
-        uses: HashMap::new(),
-        cvar: HashMap::new(),
-        lidx: HashMap::new(),
-        tmp: HashMap::new(),
+        var: HashMap::default(),
+        inl: HashSet::default(),
+        uses: HashMap::default(),
+        cvar: HashMap::default(),
+        lidx: HashMap::default(),
+        tmp: HashMap::default(),
         lines: Vec::new(),
         branches: Vec::new(),
         guards: Vec::new(),
@@ -283,7 +285,7 @@ impl<'a> Em<'a> {
     }
 
     fn count_uses(&mut self) {
-        let mut uses: HashMap<u32, u32> = HashMap::new();
+        let mut uses: HashMap<u32, u32> = HashMap::default();
         let mut add = |g: &Gx| {
             if let Gx::Ref(t, _) = g {
                 *uses.entry(*t).or_insert(0) += 1;
@@ -339,7 +341,7 @@ impl<'a> Em<'a> {
     /// effect between that could change what they read.
     fn plan_inline(&mut self) {
         // The user of each statement (the first one found) and where.
-        let mut user: HashMap<u32, u32> = HashMap::new();
+        let mut user: HashMap<u32, u32> = HashMap::default();
         for (t, ops) in self.rl.gen.iter().enumerate() {
             if self.rl.dead[t] {
                 continue;
@@ -669,6 +671,89 @@ impl<'a> Em<'a> {
         if taken { pos } else { neg }
     }
 
+    /// What a guard's condition reads, in words: the call's parameters, the script's tables
+    /// (as the call found them, or kept across calls), upvalues it keeps, results of functions
+    /// the log cannot see into. Constants alone say so (the data is then the tables'/state's).
+    fn guard_origin(&mut self, t: u32) -> String {
+        let mut params: Vec<u32> = Vec::new();
+        let mut tabs: Vec<u32> = Vec::new();
+        let mut state = false;
+        let mut opaque: Vec<String> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::default();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 4096 {
+                continue;
+            }
+            let Some(st) = self.lf.stmts.get(x as usize) else { continue };
+            if st.k == SK::Opaque {
+                let nm = if st.name != 0 { self.g.name(st.name).to_string() } else { "an unseen function".to_string() };
+                if !opaque.contains(&nm) {
+                    opaque.push(nm);
+                }
+            }
+            if matches!(st.k, SK::TRead) && st.aux != 7 && !tabs.contains(&st.table) {
+                tabs.push(st.table);
+            }
+            for a in &st.args {
+                match *a {
+                    Ex::Param(i) if !params.contains(&i) => params.push(i),
+                    Ex::Ref(r, _) => stack.push(r),
+                    Ex::Table(tid) if !tabs.contains(&tid) => tabs.push(tid),
+                    Ex::State(_) => state = true,
+                    _ => {}
+                }
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        params.sort_unstable();
+        if !params.is_empty() {
+            let names: Vec<String> = params.iter().map(|i| self.params.get(*i as usize).cloned().unwrap_or_else(|| format!("a{}", i + 1))).collect();
+            parts.push(format!("the call's {} {}", if names.len() == 1 { "argument" } else { "arguments" }, names.join(", ")));
+        }
+        let mut captured: Vec<String> = Vec::new();
+        let mut kept: Vec<String> = Vec::new();
+        let mut made = false;
+        for tid in tabs {
+            match self.lf.tables.get(&tid) {
+                Some(TabOrigin::Captured) => captured.push(self.tname(tid)),
+                Some(TabOrigin::State) => kept.push(self.tname(tid)),
+                Some(TabOrigin::Param(i)) => {
+                    let n = self.params.get(*i as usize).cloned().unwrap_or_else(|| format!("a{}", i + 1));
+                    if !params.contains(i) {
+                        parts.push(format!("the table passed as {n}"));
+                    }
+                }
+                Some(TabOrigin::Local(_)) => made = true,
+                None => {}
+            }
+        }
+        if !captured.is_empty() {
+            parts.push(format!("the script's {} {} as the call found {}", if captured.len() == 1 { "table" } else { "tables" }, captured.join(", "), if captured.len() == 1 { "it" } else { "them" }));
+        }
+        if !kept.is_empty() {
+            parts.push(format!("the {} {}, which the function changes from call to call", if kept.len() == 1 { "table" } else { "tables" }, kept.join(", ")));
+        }
+        if state {
+            parts.push("a value the function keeps between calls".to_string());
+        }
+        if !opaque.is_empty() {
+            parts.push(format!("what {} returned", opaque.join(", ")));
+        }
+        if parts.is_empty() {
+            // (a constant is data here when an earlier branch on the data chose it: the
+            // trace taints a constant loaded right after such a branch, as a VM's dispatch does)
+            return if made {
+                "its operands are constants and tables the call builds, picked by an earlier branch on the data".to_string()
+            } else {
+                "its operands are constants, picked by an earlier branch on the data".to_string()
+            };
+        }
+        let last = parts.pop().unwrap_or_default();
+        let list = if parts.is_empty() { last } else { format!("{} and {last}", parts.join(", ")) };
+        format!("it depends on {list}")
+    }
+
     fn line_of(&self, t: u32) -> u32 {
         let s = &self.lf.stmts[t as usize];
         self.g.protos.get(&s.proto).map(|p| p.line_at(s.pc)).unwrap_or(0)
@@ -741,9 +826,10 @@ impl<'a> Em<'a> {
                 let cond = self.guard_cond(t, s.aux == 1);
                 let other = self.guard_cond(t, s.aux != 1);
                 self.line(format!("-- branch (L{line}): only this way in the recorded calls; the other path never ran"));
-                self.guards.push(GuardLine { line: self.lines.len(), proto: s.proto, pc: s.pc, cond: cond.clone(), other });
+                let why = self.guard_origin(t);
+                self.guards.push(GuardLine { line: self.lines.len(), proto: s.proto, pc: s.pc, cond: cond.clone(), other, why: why.clone() });
                 self.line(format!("assert({cond}, \"a path the trace never saw (L{line})\")"));
-                self.branches.push((line, cond));
+                self.branches.push((line, branch_text(&cond, &why)));
                 return;
             }
             SK::TNew if s.op != 1 && carry.is_none() => {
@@ -1236,4 +1322,10 @@ pub fn table_literal_with(g: &Graph, entries: &[(Val, Val)], vt_of: &dyn Fn(Val)
         parts.push(format!("[{kt}] = {vt}"));
     }
     Some(format!("{{{}}}", parts.join(", ")))
+}
+
+/// A one-way branch for the partial note: its condition and, after a unit separator, what
+/// its data comes from (mod.rs splits them).
+pub fn branch_text(cond: &str, why: &str) -> String {
+    if why.is_empty() { cond.to_string() } else { format!("{cond}\u{1f}{why}") }
 }
