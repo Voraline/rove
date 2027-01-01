@@ -686,6 +686,10 @@ impl SessionCore {
         self.journal.release(reader)
     }
 
+    /// See `WorldStore::apply_local`.
+    pub fn apply_local_change(&mut self, kind: &str, id: &str, value: &Value) -> Result<(), String> {
+        self.world.as_mut().ok_or("world not received yet")?.apply_local(kind, id, value)
+    }
     pub fn world_view(&self) -> Option<WorldView> {
         self.world.as_ref().map(WorldStore::view)
     }
@@ -699,6 +703,8 @@ impl SessionCore {
             profile["shared_string_count"] = json!(decoder.shared_string_count());
             profile["shared_string_payload_bytes"] = json!(decoder.shared_string_payload_bytes());
             profile["shared_string_stored_bytes"] = json!(decoder.shared_string_stored_bytes());
+            profile["shared_string_resident_bytes"] = json!(decoder.shared_string_resident_bytes());
+            profile["shared_string_resident_estimate"] = json!(decoder.shared_string_resident_estimate());
         }
         profile
     }

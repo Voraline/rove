@@ -62,6 +62,9 @@ impl crate::rust_host::client_data::BadgeAwardReader for SessionAwards {
     fn voice_get(&self, path: &str) -> Result<Value, ()> {
         self.assets.voice_get(path)
     }
+    fn voice_post(&self, path: &str, body: &Value) -> Result<Value, ()> {
+        self.assets.voice_post(path, body)
+    }
     fn player_policy(&self, local_user: i64) -> Result<Value, ()> {
         if u64::try_from(local_user) != Ok(self.user) { return Err(()); }
         self.assets.player_policy()
@@ -1317,6 +1320,9 @@ pub struct RemotePhysicsPoseUpdate {
     pub linear_velocity: [f64; 3],
     pub angular_velocity: [f64; 3],
     pub reference_id: Option<String>,
+    /// A part this client simulates (a handed-over part): its pose is the
+    /// client's own, applied even inside the own character (a Tool's bobber).
+    pub owned: bool,
 }
 
 /// Preserve the next causal update while coalescing newer predictions. A
@@ -2605,9 +2611,13 @@ mod remote_pose_apply {
             if !is_live_server_basepart(ctx, &pose.id) {
                 continue;
             }
-            if local_char
-                .as_deref()
-                .is_some_and(|own_char| is_descendant_in_world(ctx, &pose.id, own_char))
+            // The own character's parts follow the local prediction, not
+            // received poses; a part this client simulates itself (a Tool's
+            // bobber on a rope) takes its own pose even there.
+            if !pose.owned
+                && local_char
+                    .as_deref()
+                    .is_some_and(|own_char| is_descendant_in_world(ctx, &pose.id, own_char))
             {
                 continue;
             }
@@ -2894,15 +2904,24 @@ fn vm_loop(
     // A delta applied between frames whose frame has not run yet.
     let mut deferred_pending = false;
     let result = (|| -> Result<(), String> {
-        while let Some(batch) = queue.next_queued_with_wait(vm.as_ref().map_or(Duration::from_millis(20), |vm| {
-            let normal = vm.idle_poll_interval();
-            if afk.enabled() {
-                let now = Instant::now();
-                afk.wait(now, &pacing, normal, afk.timer(now, &pacing, vm))
-            } else {
-                pacing.wait(Instant::now(), normal)
+        loop {
+            let idle_wait = |vm: Option<&Runtime>, afk: &AfkPacing, pacing: &FramePacing| {
+                vm.map_or(Duration::from_millis(20), |vm| {
+                    let normal = vm.idle_poll_interval();
+                    if afk.enabled() {
+                        let now = Instant::now();
+                        afk.wait(now, pacing, normal, afk.timer(now, pacing, vm))
+                    } else {
+                        pacing.wait(Instant::now(), normal)
+                    }
+                })
+            };
+            let mut wait = idle_wait(vm.as_ref(), &afk, &pacing);
+            if crate::memory_maintenance::before_idle_wait(wait) {
+                // The deep collect took part of the wait; keep the frame time.
+                wait = idle_wait(vm.as_ref(), &afk, &pacing);
             }
-        }))? {
+            let Some(batch) = queue.next_queued_with_wait(wait)? else { break };
             crate::memory_maintenance::between_batches();
             let _completion = (!batch.is_empty()).then(|| BatchCompletion(queue));
             if let Some(vm) = vm.as_mut() {
@@ -5755,6 +5774,7 @@ mod tests {
                 linear_velocity: [8.0, 0.0, -4.0],
                 angular_velocity: [0.0, 0.0, 0.0],
                 reference_id: None,
+                owned: false,
             },
             RemotePhysicsPoseUpdate {
                 id: "1:13".into(),
@@ -5763,6 +5783,7 @@ mod tests {
                 linear_velocity: [16.0, 0.0, -8.0],
                 angular_velocity: [0.0, 1.5, 0.0],
                 reference_id: None,
+                owned: false,
             },
             RemotePhysicsPoseUpdate {
                 id: "1:20".into(),
@@ -5771,6 +5792,7 @@ mod tests {
                 linear_velocity: [0.0, -10.0, 0.0],
                 angular_velocity: [0.0, 0.0, 0.0],
                 reference_id: None,
+                owned: false,
             },
             RemotePhysicsPoseUpdate {
                 id: "1:6".into(),
@@ -5779,6 +5801,7 @@ mod tests {
                 linear_velocity: [0.0; 3],
                 angular_velocity: [0.0; 3],
                 reference_id: None,
+                owned: false,
             },
         ]);
         assert_eq!(pending.lock().unwrap().remote_poses_coalesced, 1);
@@ -5822,6 +5845,7 @@ mod tests {
                 linear_velocity: [16.0, 0.0, -8.0],
                 angular_velocity: [0.0, 0.0, 0.0],
                 reference_id: None,
+                owned: false,
             }]);
         assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 1);
         let res2 = vm
@@ -5852,6 +5876,7 @@ mod tests {
                 linear_velocity: [16.0, 0.0, 0.0],
                 angular_velocity: [0.0, 0.0, 0.0],
                 reference_id: None,
+                owned: false,
             }]);
         assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 0);
         let res3 = vm
@@ -5861,6 +5886,63 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res3["values"], json!([5.0, 5.0]));
+    }
+
+    #[cfg(feature = "rust-host")]
+    #[test]
+    fn scripts_see_a_bobber_this_client_simulates_inside_its_own_tool() {
+        // Fisch, real 0.751 (30 Dec 2026): the per-frame Lua samples of a cast
+        // bobber equal the poses the client sends. Rove's VM kept it at its
+        // launch pose, moving at 60 studs/s without moving.
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 5,
+            "local_player": "1:2",
+            "services": {"Players": "1:1", "Workspace": "1:4"},
+            "nodes": [
+                {"id": "game", "class_name": "DataModel", "name": "Game", "properties": {}},
+                {"id": "1:1", "class_name": "Players", "name": "Players", "parent": "game", "properties": {}},
+                {"id": "1:2", "class_name": "Player", "name": "Me", "parent": "1:1", "properties": {"UserId": 10, "Character": {"$ref": "1:3"}}},
+                {"id": "1:3", "class_name": "Model", "name": "Me", "parent": "1:4", "properties": {}},
+                {"id": "1:4", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {"Gravity": 196.2}},
+                {"id": "1:5", "class_name": "Humanoid", "name": "Humanoid", "parent": "1:3", "properties": {}},
+                {"id": "1:7", "class_name": "Tool", "name": "Rod", "parent": "1:3", "properties": {}},
+                {"id": "1:8", "class_name": "Part", "name": "bobber", "parent": "1:7", "received_creation_complete": true, "properties": {
+                    "CFrame": {"$cframe": {"position": [0.0, 132.0, 0.0], "rotation": identity}},
+                    "Size": {"$vector3": [0.5, 0.5, 0.5]},
+                    "AssemblyLinearVelocity": {"$vector3": [0.0, 48.0, -35.0]},
+                    "Anchored": false
+                }}
+            ]
+        });
+        let view = fixture_shared_view(&snapshot);
+        let mut vm = Runtime::new_with_shared_world(snapshot, 32, &view).unwrap();
+        let pending = Arc::new(Mutex::new(PhysicsFeedbackQueue::default()));
+        let pose = |owned: bool| RemotePhysicsPoseUpdate {
+            id: "1:8".into(),
+            position: [0.0, 126.5, -22.0],
+            rotation: identity,
+            linear_velocity: [0.0, 0.25, 0.0],
+            angular_velocity: [0.0; 3],
+            reference_id: None,
+            owned,
+        };
+        // A received pose inside the own character is the prediction's, not
+        // the server's: not applied.
+        pending.lock().unwrap().push_remote_poses(vec![pose(false)]);
+        assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 0);
+        // This client's own simulated pose is.
+        pending.lock().unwrap().push_remote_poses(vec![pose(true)]);
+        assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 1);
+        let res = vm
+            .execute_control("local b = workspace.Me.Rod.bobber return b.Position.Y, b.Position.Z, b.AssemblyLinearVelocity.Y".into(), 2000)
+            .unwrap();
+        assert_eq!(res["values"], json!([126.5, -22.0, 0.25]));
+        // A script that moves the bobber itself still wins.
+        successful(&vm.execute_control("workspace.Me.Rod.bobber.CFrame = CFrame.new(5, 140, 5)".into(), 2000).unwrap()).unwrap();
+        pending.lock().unwrap().push_remote_poses(vec![pose(true)]);
+        assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 0);
     }
 
     #[cfg(feature = "rust-host")]
@@ -5893,6 +5975,7 @@ mod tests {
             linear_velocity: [vx, 0.0, 0.0],
             angular_velocity: [0.0; 3],
             reference_id: None,
+            owned: false,
         };
         // Walking at 24 studs/s; a game script then turns off its collisions.
         pending.lock().unwrap().push_remote_poses(vec![pose(10.0, 24.0)]);

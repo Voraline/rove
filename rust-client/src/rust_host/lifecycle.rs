@@ -60,7 +60,9 @@ fn module_error_report(lua: &Lua, value: Value) -> Result<Value> {
     super::scheduler::queue_error_report(lua, lua.current_thread(), super::scheduler::ScriptError { message, frames });
     Ok(value)
 }
-const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CATALOG_BYTES: usize = crate::script_catalog::MAX_CATALOG;
+/// Hex text of the largest signed script (two characters a byte).
+const MAX_SCRIPT_HEX: usize = 2 * crate::program_check::MAX_SIGNED_SCRIPT;
 /// Largest script Source or bytecode handled (see `bytecode_format::MAX_BYTES`).
 const MAX_SOURCE: usize = crate::bytecode_format::MAX_BYTES;
 const MAX_BUNDLE_ENTRIES: usize = 256;
@@ -146,6 +148,13 @@ struct Lifecycle {
     builtin_sources: HashMap<String, Arc<Json>>,
     modules: HashMap<String, ModuleEntry>,
     scripts: HashMap<String, ScriptEntry>,
+    /// Scripts that ran to the end and were then taken out of the game with
+    /// their own Parent nil (a server removal), whose entry
+    /// `drop_gone_scripts` let go of so the removed instance can be freed.
+    /// While the instance lives they still count as started (with the Actor
+    /// they started under): put back by a script that held it, it does not
+    /// run again, as when its entry was kept.
+    finished_detached: HashMap<String, Option<String>>,
     self_destroyed: HashSet<String>,
     compiled_script_closures: HashMap<String, CompiledScriptClosure>,
     /// Each compiled script's chunk name (its full name when it was
@@ -153,6 +162,8 @@ struct Lifecycle {
     /// "Script '...'" lines name the script as it is now.
     chunk_names: HashMap<String, String>,
     origins: HashMap<String, String>,
+    /// `chunk_names` and `origins` sizes after their last prune.
+    names_pruned_at: (usize, usize),
     actor_id: Option<String>,
     initial_ready: bool,
     templates_ready: bool,
@@ -238,9 +249,9 @@ fn validate_original_bytecode(entry: &Json) -> Result<()> {
         .and_then(Json::as_str)
         .ok_or_else(|| err("invalid original bytecode metadata"))?;
     if original.is_empty()
-        || original.len() > 256 * 1024
+        || original.len() > MAX_SCRIPT_HEX
         || normalized.is_empty()
-        || normalized.len() > 256 * 1024
+        || normalized.len() > MAX_SCRIPT_HEX
     {
         return Err(err("invalid original bytecode size"));
     }
@@ -289,7 +300,7 @@ fn validate_entry(id: &str, entry: &Json) -> Result<()> {
             && hex.len() >= 4
             && hex.len() < 512
             && (hex.starts_with("0d03") || hex.starts_with("0e03"));
-        if (!verified && !small) || hex.len() > 256 * 1024 || hex.len() % 2 != 0 {
+        if (!verified && !small) || hex.len() > MAX_SCRIPT_HEX || hex.len() % 2 != 0 {
             return Err(err("unverified or oversized script bytecode"));
         }
         let _ = hex_decode(hex)?;
@@ -2581,6 +2592,112 @@ fn refresh_running_script_statuses(state: &mut Lifecycle) {
     }
 }
 
+/// Forget the scripts that have ended and are gone from the game.
+///
+/// A finished script the server removed (or that was destroyed) kept its
+/// entry for the session: the finished thread, the environment (whose
+/// `script` global holds the Instance, and so the removed tree, alive) and
+/// the scheduler context that goes with the thread. A place whose server
+/// re-creates an effect Script a few times a second grew by ~3.5 KB per copy
+/// (place 5971639715, 29 Dec: 14k dead `effect` scripts after 40 min). Once
+/// the entry goes, the collector and `retire_unreachable_removals` free
+/// them; closures and connections the script made hold their own
+/// environment, so nothing a script can see changes. A script that comes
+/// back gets a new entry and runs again, as a new instance would on Roblox.
+///
+/// Kept: running threads (a removed or nil-parented script that still runs
+/// keeps running), and a completed script that a client script only took out
+/// of the DataModel (`Parent = nil`): its entry is what keeps it from running
+/// again if it is put back.
+/// A completed script the server released with its own Parent nil (so it
+/// still counts as started) leaves only its id in `finished_detached`, which
+/// keeps it from running again the same way while the instance lives.
+fn drop_gone_scripts(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>>) -> Result<()> {
+    let dropped: Vec<ScriptEntry> = {
+        let world = ctx.borrow();
+        let mut guard = state.borrow_mut();
+        if !guard.finished_detached.is_empty() {
+            // Freed (or destroyed) since: nothing can put it back.
+            guard.finished_detached.retain(|id, _| world.nodes.is_live(id));
+        }
+        if guard.scripts.is_empty() {
+            return Ok(());
+        }
+        let mut memo = AncestorMemo::default();
+        let gone: Vec<String> = guard
+            .scripts
+            .iter()
+            .filter(|(id, entry)| {
+                let ended = entry.thread.as_ref().is_none_or(|thread| {
+                    matches!(thread.status(), ThreadStatus::Finished | ThreadStatus::Error)
+                });
+                if !ended {
+                    return false;
+                }
+                if !world.nodes.is_live(id) || world.released(id) {
+                    return true;
+                }
+                // Stopped (it starts again if it comes back either way) and
+                // out of the game.
+                !entry.active
+                    && world.nodes.class_name(id) != Some("DataModel")
+                    && !memo.has_ancestor_class(&world, id, "DataModel")
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let mut dropped = Vec::with_capacity(gone.len());
+        for id in &gone {
+            if let Some(entry) = guard.scripts.remove(id) {
+                // Released by the server while it was still the started
+                // script (its own Parent nil keeps it started): it must not
+                // start again if a script that held it puts it back.
+                if entry.active && world.nodes.is_live(id) {
+                    guard.finished_detached.insert(id.clone(), entry.start_actor.clone());
+                }
+                dropped.push(entry);
+            }
+            guard.self_destroyed.remove(id);
+            if let Some(closure) = guard.compiled_script_closures.remove(id) {
+                lua.remove_registry_value(closure.function)?;
+                lua.remove_registry_value(closure.environment)?;
+            }
+        }
+        prune_script_names(&world, &mut guard);
+        guard.invalidate_status();
+        dropped
+    };
+    for entry in dropped {
+        lua.remove_registry_value(entry.environment)?;
+    }
+    Ok(())
+}
+
+/// `chunk_names` and `origins` for instances the world has forgotten (no
+/// Luau handle reaches them any more): a chunk name whose instance is gone
+/// can't name a script, and an origin nobody can clone from again is only
+/// kept while a later copy's lineage runs through it. Amortized: a pass runs
+/// when either map has doubled since the last one.
+fn prune_script_names(world: &world::World, state: &mut Lifecycle) {
+    const MIN: usize = 256;
+    if state.chunk_names.len() >= MIN.max(state.names_pruned_at.0.saturating_mul(2)) {
+        let Lifecycle { chunk_names, scripts, modules, .. } = state;
+        chunk_names.retain(|id, _| {
+            world.nodes.contains_key(id) || scripts.contains_key(id) || modules.contains_key(id)
+        });
+        state.names_pruned_at.0 = state.chunk_names.len();
+    }
+    if state.origins.len() >= MIN.max(state.names_pruned_at.1.saturating_mul(2)) {
+        let sources: HashSet<String> = state.origins.values().cloned().collect();
+        state
+            .origins
+            .retain(|id, _| world.nodes.contains_key(id) || sources.contains(id));
+        state.names_pruned_at.1 = state.origins.len();
+    }
+}
+
 /// Reconcile eligible local scripts after replication or a local instance change.
 pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
     let state = reconcile_scripts(lua, ctx)?;
@@ -2718,15 +2835,18 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
                 // (Parent = nil), destroys the Actor and then reports on a
                 // remote every second; on a real client it never reports,
                 // while scripts that only set their Parent to nil keep running.
-                let actor_gone = state
-                    .borrow()
-                    .scripts
-                    .get(&id)
-                    .filter(|entry| entry.active)
-                    .and_then(|entry| entry.start_actor.as_deref())
-                    .is_some_and(|actor_id| {
-                        world.nodes.with_node(actor_id, |node| node.destroyed).unwrap_or(true)
-                    });
+                let actor_gone = {
+                    let guard = state.borrow();
+                    guard
+                        .scripts
+                        .get(&id)
+                        .filter(|entry| entry.active)
+                        .and_then(|entry| entry.start_actor.as_deref())
+                        .or_else(|| guard.finished_detached.get(&id).and_then(|actor| actor.as_deref()))
+                        .is_some_and(|actor_id| {
+                            world.nodes.with_node(actor_id, |node| node.destroyed).unwrap_or(true)
+                        })
+                };
                 // A real client starts client scripts once the game has loaded,
                 // except those in ReplicatedFirst: they start as soon as
                 // ReplicatedFirst has finished replicating (the client's script
@@ -2777,7 +2897,8 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
             let (active, self_destroy_continuation) = {
                 let guard = state.borrow();
                 (
-                    guard.scripts.get(&id).is_some_and(|e| e.active),
+                    guard.scripts.get(&id).is_some_and(|e| e.active)
+                        || guard.finished_detached.contains_key(&id),
                     guard.self_destroyed.contains(&id),
                 )
             };
@@ -2798,6 +2919,8 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
                 if actor_gone {
                     guard.self_destroyed.remove(&id);
                 }
+                // Stopped like a kept entry would be: it may start again.
+                guard.finished_detached.remove(&id);
                 if let Some(entry) = guard.scripts.get_mut(&id) {
                     entry.active = false;
                     entry.thread = None;
@@ -2812,7 +2935,10 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
                 }
                 guard.invalidate_status();
             }
-            let already_active = state.borrow().scripts.get(&id).is_some_and(|e| e.active);
+            let already_active = {
+                let guard = state.borrow();
+                guard.scripts.get(&id).is_some_and(|e| e.active) || guard.finished_detached.contains_key(&id)
+            };
             if should_run && !disabled && !already_active {
                 let instance = world::instance(lua, ctx, &id)?;
                 match compile_for_instance(lua, ctx, &id, instance, &state) {
@@ -2851,9 +2977,12 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
                     }
                     Err(error) => {
                         let mut text = error.to_string();
+                        // Held back for the catalog budget: it starts once
+                        // removals make room (script_catalog retries it).
                         let mut unavailable = text.contains("code_unavailable")
                             || text.contains("code unavailable")
-                            || text.contains("verification_pending");
+                            || text.contains("verification_pending")
+                            || text.contains("catalog_size_limit");
                         // A script the server sent without any code fails to
                         // load on a real client, once: the console gets one
                         // MessageError that is just the chunk name (the
@@ -2910,6 +3039,7 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
             super::signals::disconnect_script_connections(lua, &owners)?;
         }
     }
+    drop_gone_scripts(lua, ctx, &state)?;
     {
         let world = ctx.borrow();
         let final_player = current_local_player_str(&world).map(str::to_owned);

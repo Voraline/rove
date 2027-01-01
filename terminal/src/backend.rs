@@ -450,6 +450,16 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
                     }
                     Ok(())
                 }
+                // Voice send: clip upload, push-to-talk audio and the instant stop, on this
+                // thread so a stop or a frame never waits for the Luau engine.
+                Ok(Some(value)) if value["op"].as_str().is_some_and(headless_luau::voice_ops::handles) => {
+                    if let Some(reply) = headless_luau::voice_ops::handle(&value) {
+                        if send_stdout(&reply).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }
                 Ok(Some(value)) => match value["op"].as_str() {
                     // The person's answer to Roblox's check (or closing it),
                     // for the join waiting in `ask_person`.
@@ -464,10 +474,20 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
                     Some("challenge_cancel") => challenge_inbox()
                         .deliver(headless_luau::generic_challenge::ChallengeReply::Cancelled)
                         .map_err(str::to_owned),
+                    // With a `debug` object: a script debugger run (live_ops/debug.rs).
                     Some("execute") => value["source"]
                         .as_str()
                         .ok_or_else(|| "Missing source".to_owned())
-                        .and_then(|s| input_control.execute(s.to_owned())),
+                        .and_then(|s| {
+                            if let Some(debug) = value.get("debug").filter(|d| d.is_object()) {
+                                return input_control.execute_debug(s.to_owned(), debug.clone());
+                            }
+                            match value.get("envlog").filter(|v| !v.is_null()) {
+                                // An env-log run (rove-web's Env log button).
+                                Some(options) => input_control.execute_logged(s.to_owned(), options.clone()),
+                                None => input_control.execute(s.to_owned()),
+                            }
+                        }),
                     Some("status") => value["job_id"]
                         .as_u64()
                         .ok_or_else(|| "Missing job ID".to_owned())
@@ -904,7 +924,7 @@ fn join_session(
                 }
             };
             let mut public = json!({});
-            for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "transport_driver_notes", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "streaming", "world_nodes", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error", "client_version", "network_loop_max_gap_ms", "received_message_max_wait_ms", "reply_queue_max_wait_ms", "afk", "presence", "join_only"] {
+            for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "transport_driver_notes", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "streaming", "world_nodes", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "negotiated_capabilities", "server_capabilities", "connection_compression", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error", "client_version", "network_loop_max_gap_ms", "received_message_max_wait_ms", "reply_queue_max_wait_ms", "afk", "presence", "join_only"] {
                 if let Some(value) = report.get(key) { public[key] = value.clone(); }
             }
             // Why the Luau engine stopped, when it did: the session's own error

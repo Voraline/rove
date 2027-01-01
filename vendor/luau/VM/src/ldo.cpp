@@ -343,19 +343,22 @@ extern "C" void rove_host_call_leave(lua_State* L)
 static void rove_settle_suspended_calls(lua_State* L)
 {
     const uint8_t marks = L->rovecalls;
+    // The debugger's and the env logger's marks outlive the resume (0 without
+    // a debug or env-log run).
+    const uint8_t keep = marks & ROVE_THREAD_KEEPBITS;
     if (LUAU_LIKELY(!(marks & ROVE_THREAD_SUSPENDEDCALLS)))
     {
-        L->rovecalls = 0;
+        L->rovecalls = keep;
         return;
     }
     if (marks & ROVE_THREAD_PREEMPTED)
     {
-        L->rovecalls = ROVE_THREAD_SUSPENDEDCALLS;
+        L->rovecalls = ROVE_THREAD_SUSPENDEDCALLS | keep;
         return;
     }
     for (CallInfo* ci = L->base_ci + 1; ci <= L->ci; ci++)
         ci->flags &= ~ROVE_CALLINFO_SUSPENDEDCALL;
-    L->rovecalls = 0;
+    L->rovecalls = keep;
 }
 
 // Rove: the C-call levels owed by suspended calls below `top`, which runs
@@ -383,9 +386,12 @@ static void rove_note_suspended_call(lua_State* L, CallInfo* ci)
 
 // Rove: the host preempts L (the deadline interrupt, or a coroutine passing a
 // preemption up). Call right before the lua_yield.
+extern "C" void rove_envlog_preempted(lua_State* L); // rust-runtime-sys vm_envlog.cpp
 extern "C" void rove_mark_preempted(lua_State* L)
 {
     L->rovecalls |= ROVE_THREAD_PREEMPTED;
+    if (L->rovecalls & ROVE_THREAD_ENVLOG)
+        rove_envlog_preempted(L);
 }
 
 // Rove: Roblox's built-ins are leaf native functions: calling one costs a

@@ -100,6 +100,27 @@ typedef struct CallInfo
 // Rove: lua_State::rovecalls bits.
 #define ROVE_THREAD_SUSPENDEDCALLS 1 // some frame may carry ROVE_CALLINFO_SUSPENDEDCALL
 #define ROVE_THREAD_PREEMPTED 2      // the last yield was a host preemption
+// The script debugger's marks (rust-client rust_host/debugger.rs). They are
+// kept across resumes (rove_settle_suspended_calls) and only ever set while
+// a debug run is attached.
+#define ROVE_THREAD_DEBUGPAUSED 4    // the thread is paused by the debugger
+#define ROVE_THREAD_DEBUGRELAY 8     // the thread yielded to pass a child's debugger pause up
+#define ROVE_THREAD_DEBUGMOVED 16    // a script resumed this paused child itself
+#define ROVE_THREAD_DEBUGBITS (ROVE_THREAD_DEBUGPAUSED | ROVE_THREAD_DEBUGRELAY | ROVE_THREAD_DEBUGMOVED)
+// Rove env logger (rust-client rust_host/envlog, rust-runtime-sys vm_envlog.cpp).
+// Bits 4, 8 and 16 are left to the script debugger. These bits outlive a
+// resume (rove_settle_suspended_calls keeps them) and are only ever set
+// while an env-log run is active.
+#define ROVE_THREAD_ENVLOG 32        // the thread is in the env-log run's thread set
+#define ROVE_THREAD_ENVPENDING 64    // the env-log hook waits for a result on this thread
+#define ROVE_THREAD_ENVBITS (ROVE_THREAD_ENVLOG | ROVE_THREAD_ENVPENDING)
+// Every mark that outlives a resume: the debugger's and the env logger's.
+#define ROVE_THREAD_KEEPBITS (ROVE_THREAD_DEBUGBITS | ROVE_THREAD_ENVBITS)
+// A new or resumed thread single-steps when a tracer wants it: the env log
+// steps exactly its own threads; otherwise the parent's flag (the debugger's
+// step-into) carries over as before.
+#define rove_child_singlestep(parent, child) \
+    (((child)->rovecalls & ROVE_THREAD_ENVLOG) != 0 || ((parent)->singlestep && ((parent)->rovecalls & ROVE_THREAD_ENVLOG) == 0))
 
 #define TAGGED_PAGESET_BASE (LUA_TSTRING)
 #define TAGGED_PAGESET_SIZE (LUA_T_COUNT - TAGGED_PAGESET_BASE)
@@ -331,6 +352,11 @@ typedef struct global_State
     // default dispatcher is installed; writes to it and hooks clear that bit.
     struct LuaTable* rovedefaultnamecallmt;
 
+    // Rove: the env logger's run state for this VM (rust-runtime-sys
+    // vm_envlog.cpp), NULL when no run is active. Its pin lists are GC roots
+    // (markroot/atomic): Rust-owned, never a Lua object.
+    struct RoveEnvlog* rovepins;
+
 #ifdef LUAI_GCMETRICS
     GCMetrics gcmetrics;
 #endif
@@ -379,6 +405,15 @@ struct lua_State
     LuaTable* finalizers; // optional table of all the callbacks to run when this thread completes (see coroutine.finally)
 
     void* userdata;
+
+    // Rove env logger: the call-frame index (ci - base_ci) of the innermost
+    // call the hook waits on while ROVE_THREAD_ENVPENDING is set; frames
+    // deeper than it (the callee) do not step through the hook.
+    int rovependingci;
+
+    // Rove env logger: this thread's entry in the run's thread set (NULL
+    // when it has none), so the per-op hook finds it without a lookup.
+    void* roveenvthread;
 };
 // clang-format on
 

@@ -124,6 +124,32 @@ pub(super) fn json_fits(value: &Json, limit: usize) -> bool {
     crate::json_bounds::encoded_within(value, limit)
 }
 
+/// Whether a snapshot or delta fits `limit` leaving out its `script_sources`:
+/// the script catalog has its own bounds (per entry, and the session budget
+/// `script_catalog::MAX_CATALOG`), and a place's scripts arrive in a few big
+/// receipts that a world bound would cut short.
+pub(super) fn json_fits_beside_catalog(value: &Json, limit: usize) -> bool {
+    let Some(root) = value.as_object().filter(|root| root.contains_key("script_sources")) else {
+        return json_fits(value, limit);
+    };
+    let mut used = 2usize;
+    for (key, value) in root {
+        if key == "script_sources" {
+            continue;
+        }
+        let Some(left) = limit.checked_sub(used + key.len() + 4) else {
+            return false;
+        };
+        let size = match crate::json_bounds::upper_bound(value, left) {
+            Some(size) => size,
+            None if json_fits(value, left) => crate::json_bounds::encoded_len(value),
+            None => return false,
+        };
+        used += size + key.len() + 4;
+    }
+    used <= limit
+}
+
 fn json_parser_depth(value: &Json, remaining: usize) -> bool {
     match value {
         Json::Array(values) => remaining > 1 && values.iter().all(|v| json_parser_depth(v, remaining - 1)),
@@ -145,6 +171,12 @@ impl Response {
 }
 
 impl Session {
+    /// Tests: the session VM's Lua state.
+    #[cfg(test)]
+    pub(crate) fn test_lua(&self) -> Option<&Lua> {
+        self.vm.as_ref().map(|vm| &vm.lua)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -347,6 +379,7 @@ struct Vm {
     last_prune: Instant,
     nodes_pruned: u64,
     last_destroyed_sweep: Instant,
+    last_removal_sample: Instant,
     destroyed_forgotten: u64,
     /// Instances of trees the server removed, let go of once unreachable.
     removals_retired: u64,
@@ -364,6 +397,8 @@ fn luau_pages_released() -> u64 {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        // The script debugger's run ends with the VM (no Lua call is made).
+        super::debugger::vm_closing(&self.lua);
         crate::memory_diagnostics::heap("vm_before_drop");
         if std::env::var_os("ROVE_MEMORY_DIAGNOSTICS").is_some() {
             let w = self.world.borrow();
@@ -462,9 +497,7 @@ impl Vm {
         if !(8..=1536).contains(&memory) {
             return Err("Lua memory limit must be 8..512 MiB".into());
         }
-        if !snapshot.is_object()
-            || !json_fits(snapshot, MAX_SNAPSHOT)
-        {
+        if !snapshot.is_object() || !json_fits_beside_catalog(snapshot, MAX_SNAPSHOT) {
             return Err("world snapshot must be an object no larger than 8 MiB".into());
         }
         let world = Rc::new(RefCell::new(world::World::from_snapshot(snapshot, shared)?));
@@ -507,6 +540,7 @@ impl Vm {
             actor_io: super::actor_io::ActorIoRouter::default(),
             last_prune: Instant::now(),
             last_destroyed_sweep: Instant::now(),
+            last_removal_sample: Instant::now(),
             destroyed_forgotten: 0,
             removals_retired: 0,
             last_diagnostics: None,
@@ -535,27 +569,103 @@ impl Vm {
         args: MultiValue,
         budget: u64,
         resumable: bool,
+        debug: Option<&Json>,
+        envlog: Option<super::envlog::Options>,
     ) -> Result<u64, String> {
-        self.reserve_root_memory()?;
+        // A debug run and an env-log run are each a whole run of their own.
+        if debug.is_some() && envlog.is_some() {
+            let error = String::from("a run is either debugged or env-logged, not both");
+            if let Some(options) = &envlog {
+                super::envlog::start_failed(&options.run, &error);
+            }
+            return Err(error);
+        }
+        let run = envlog.as_ref().map(|o| o.run.clone());
+        let result = self.start_inner(source, args, budget, resumable, debug, envlog);
+        if let (Some(run), Err(error)) = (&run, &result) {
+            // envlog::start reports its own refusals; the rest (a compile
+            // error, the job limit) happen before the logger is reached.
+            if !super::envlog::reported(run) {
+                super::envlog::start_failed(run, error);
+            }
+        }
+        result
+    }
+
+    fn start_inner(
+        &mut self,
+        source: &str,
+        args: MultiValue,
+        budget: u64,
+        resumable: bool,
+        debug: Option<&Json>,
+        envlog: Option<super::envlog::Options>,
+    ) -> Result<u64, String> {
+        // A debug run (the app's script debugger) is the same job, loaded
+        // the same way; the debugger only adds its breakpoints and hooks.
+        let run = match debug {
+            Some(debug) => Some(super::debugger::begin(&self.lua, debug)?),
+            None => None,
+        };
+        let lua = self.lua.clone();
+        let refused = |run: Option<super::debugger::Begin>, error: String| {
+            if let Some(run) = run {
+                super::debugger::start_failed(&lua, run, "refused", &error);
+            }
+            error
+        };
+        if let Err(error) = self.reserve_root_memory() {
+            return Err(refused(run, error));
+        }
         if source.len() > MAX_SOURCE {
-            return Err("source exceeds 100 MiB".into());
+            return Err(refused(run, "source exceeds 100 MiB".into()));
         }
         if self.jobs.len() >= 128 {
-            return Err("too many active source jobs".into());
+            return Err(refused(run, "too many active source jobs".into()));
         }
         let chunk_name = source_helpers::executor_chunk_name(&self.lua);
-        let function = super::integrity::load_source(&self.lua, &chunk_name, source)
-            .map_err(|e| e.to_string())?;
-        super::closures::mark_executor_closure(&self.lua, &function)
-            .map_err(|e| e.to_string())?;
-        let environment = self.authored_environment.clone();
-        if !function
-            .set_environment(environment.clone())
-            .map_err(|e| e.to_string())?
-        {
-            return Err("could not set authored function environment".into());
+        let function = match super::integrity::load_source(&self.lua, &chunk_name, source) {
+            Ok(function) => function,
+            Err(error) => {
+                let error = error.to_string();
+                if let Some(run) = run {
+                    super::debugger::start_failed(&self.lua, run, "compile", &error);
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = super::closures::mark_executor_closure(&self.lua, &function) {
+            return Err(refused(run, error.to_string()));
         }
-        self.start_function(function, args, budget, resumable)
+        let environment = self.authored_environment.clone();
+        match function.set_environment(environment.clone()) {
+            Ok(true) => {}
+            Ok(false) => return Err(refused(run, "could not set authored function environment".into())),
+            Err(error) => return Err(refused(run, error.to_string())),
+        }
+        let Some(run) = run else {
+            if let Some(options) = envlog {
+                super::envlog::start(&self.lua, &function, &environment, source, options)?;
+                let started = self.start_function(function, args, budget, resumable);
+                if started.is_err() {
+                    super::envlog::stop(&self.lua, "error");
+                }
+                return started;
+            }
+            return self.start_function(function, args, budget, resumable);
+        };
+        let prepared = super::debugger::prepare(&self.lua, run, &function);
+        match self.start_function(function, args, budget, resumable) {
+            Ok(id) => {
+                let thread = self.jobs.get(&id).cloned();
+                super::debugger::attach(&self.lua, prepared, thread, id);
+                Ok(id)
+            }
+            Err(error) => {
+                super::debugger::abort(&self.lua, prepared, &error);
+                Err(error)
+            }
+        }
     }
 
     fn start_function(
@@ -685,6 +795,10 @@ impl Vm {
         if !(1..=2000).contains(&budget) {
             return Err("CPU step budget must be 1..2000 ms".into());
         }
+        // An env-log run's time limit and idle end (one load without a run).
+        if super::envlog::active() {
+            super::envlog::tick(&self.lua);
+        }
         if op == "render" {
             super::drawing::publish(&self.lua).map_err(|e| e.to_string())?;
             let parts = command.get("parts").and_then(Json::as_bool).unwrap_or(true);
@@ -753,11 +867,22 @@ impl Vm {
                     .get("source")
                     .and_then(Json::as_str)
                     .ok_or("execute requires source text")?;
+                // An env-log run (DESIGN envlog §3.8): the same start, with the
+                // hooks armed around the root function before its first resume.
+                let envlog = match command.get("envlog").filter(|v| !v.is_null()) {
+                    Some(options) => Some(
+                        serde_json::from_value::<super::envlog::Options>(options.clone())
+                            .map_err(|e| format!("invalid envlog options: {e}"))?,
+                    ),
+                    None => None,
+                };
                 match self.start(
                     source,
                     MultiValue::new(),
                     budget,
                     command["resume_across_frames"].as_bool().unwrap_or(false),
+                    command.get("debug").filter(|debug| debug.is_object()),
+                    envlog,
                 ) {
                     Ok(id) => started_job = Some(id),
                     Err(error) => {
@@ -1020,6 +1145,17 @@ impl Vm {
         if export_mutations {
             response["destroyed_forgotten"] = json!(self.destroyed_forgotten);
             response["removals_retired"] = json!(self.removals_retired);
+            let counts = self.world.borrow().removal_counts;
+            response["removals"] = json!({
+                "received": counts.received,
+                "not_live": counts.not_live,
+                "retired_roots": counts.retired_roots,
+                "detached_roots": self.world.borrow().received_detached.len(),
+                "held_roots": counts.held_roots,
+                "held_nodes": counts.held_nodes,
+                "split_roots": counts.split_roots,
+                "whole_root_held": counts.whole_root_held, "whole_humanoid": counts.whole_humanoid,
+            });
         }
         response["wrappers_compacted"] = json!(self.wrappers_compacted);
         if op == "gui_action" {
@@ -1147,6 +1283,23 @@ impl Vm {
         self.last_destroyed_sweep = now;
         // Trees the server removed are let go of first, once nothing reaches them.
         self.removals_retired += super::world::retire_unreachable_removals(&self.lua, &self.world) as u64;
+        if now.duration_since(self.last_removal_sample) >= Duration::from_secs(30)
+            && std::env::var_os("ROVE_MEMORY_DIAGNOSTICS").is_some()
+        {
+            self.last_removal_sample = now;
+            let world = self.world.borrow();
+            let counts = world.removal_counts;
+            eprintln!("MEMORY_SAMPLE_REMOVALS {}", json!({
+                "node_count": world.nodes.len(),
+                "destroyed_pending": world.nodes.destroyed_ids().len(),
+                "detached_roots": world.received_detached.len(),
+                "received": counts.received, "not_live": counts.not_live,
+                "retired_roots": counts.retired_roots, "split_roots": counts.split_roots,
+                "held_roots": counts.held_roots, "held_nodes": counts.held_nodes,
+                "whole_root_held": counts.whole_root_held, "whole_humanoid": counts.whole_humanoid,
+                "removals_retired": self.removals_retired, "destroyed_forgotten": self.destroyed_forgotten,
+            }));
+        }
         let destroyed = self.world.borrow().nodes.destroyed_ids();
         if destroyed.is_empty() {
             return;
@@ -1307,19 +1460,24 @@ impl Vm {
         }
         let mut output = String::new();
         let mut truncated = false;
+        let mut frame_dropped = 0u64;
         for (kind, text) in source_helpers::drain_console(&self.lua) {
             let line = if kind == "warn" {
                 format!("WARN: {text}\n")
             } else {
                 format!("{text}\n")
             };
-            let room = (64usize * 1024).saturating_sub(output.len());
-            let mut take = line.len().min(room);
-            while !line.is_char_boundary(take) {
-                take -= 1;
+            // Whole lines only (a console line is at most 16 KiB), and the lines past the room
+            // are counted in one line at the end rather than lost without a word.
+            if output.len() + line.len() <= OUTPUT_ROOM {
+                output.push_str(&line);
+            } else {
+                frame_dropped += 1;
             }
-            output.push_str(&line[..take]);
-            truncated |= take < line.len();
+        }
+        if frame_dropped != 0 {
+            truncated = true;
+            output.push_str(&format!("WARN: -- {frame_dropped} console lines dropped (more than 48 KiB of output in one frame)\n"));
         }
         let mut actor_pending = 0usize;
         if let Some(actors) = actor_status.as_array_mut() {
@@ -1331,7 +1489,7 @@ impl Vm {
                     if let Some(Json::String(text)) = fields.remove("output") {
                         if !text.is_empty() {
                             let line = format!("[Actor {id}] {text}");
-                            let room = (64usize * 1024).saturating_sub(output.len());
+                            let room = OUTPUT_ROOM.saturating_sub(output.len());
                             let mut take = line.len().min(room);
                             while !line.is_char_boundary(take) {
                                 take -= 1;
@@ -1640,3 +1798,8 @@ mod tests;
 #[cfg(test)]
 #[path = "session_actor_fairness_tests.rs"]
 mod actor_fairness_tests;
+
+/// A frame reply's console text, at most: the whole reply must stay under the dashboard's
+/// 64 KiB event limit (past it the reply is replaced by a notice and every line of that frame
+/// is lost, E2 #28), so a frame with more output is cut and says so (`output_truncated`).
+const OUTPUT_ROOM: usize = 48 * 1024 - 128;

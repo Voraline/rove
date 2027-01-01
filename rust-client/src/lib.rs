@@ -38,8 +38,21 @@ pub mod connection_probe;
 mod decompiler;
 pub mod executor_identity;
 pub mod session_control;
+pub mod voice_audio;
+pub mod voice_ops;
+pub mod voice_signal;
+#[cfg(feature = "voice-listen-core")]
+pub mod voice_talk;
+#[cfg(feature = "voice-listen-core")]
+pub mod voice_rtc;
+#[cfg(all(feature = "voice-listen", not(feature = "voice-listen-webrtc-rs")))]
+pub mod voice_rtc_lw;
+#[cfg(feature = "voice-listen-webrtc-rs")]
+pub mod voice_rtc_rs;
 pub mod purchases;
 pub mod net_inspector;
+/// The env logger's pure core (schema, builder, redaction, renderers).
+pub mod envlog;
 pub mod engine_attributes;
 // Only the legacy C++ host installs callback tables. The Rust host calls the
 // shared engine operations directly and must not link those old entry points.

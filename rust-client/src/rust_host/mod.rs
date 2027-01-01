@@ -55,6 +55,10 @@ pub mod geometry;
 pub mod gui;
 pub(crate) mod hierarchy_events;
 pub mod host_io_bindings;
+/// The env logger's engine side (DESIGN ~/relcheck/envlog/DESIGN.md §3).
+pub(crate) mod envlog;
+/// Thread births, frees and resumes for the engine tracers (env log, debugger).
+pub(crate) mod trace_registry;
 pub(crate) mod humanoid_health;
 pub(crate) mod humanoid_state;
 mod instance_place;
@@ -73,6 +77,8 @@ pub(crate) mod joint_graph;
 pub mod lifecycle;
 /// Native requests of the app's live control (`live_<group>_<verb>`, features wave A).
 pub mod live;
+/// The app's script debugger for the user's own executor runs (`live_debug_*`, debug hooks).
+pub mod debugger;
 pub mod live_chat;
 /// Native `live_hud_<verb>` requests: the CoreGui hotbar for the 3D view's play mode.
 pub mod live_hud;
@@ -128,6 +134,7 @@ mod runtime_identity;
 mod script_bytes;
 mod derived_reads;
 mod reflected_signals;
+mod voice_listen;
 mod reflection;
 pub(crate) mod write_rules;
 #[cfg(test)]
@@ -191,6 +198,8 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     pathfinding::install(lua, ctx)?;
     service_requests::install(lua, ctx)?;
     source_helpers::install(lua, ctx)?;
+    // The executor's `voice` library, only on a worker started with voice on.
+    voice_listen::install(lua, ctx)?;
     signal_lib::install(lua)?;
     decompile_binding::install(lua, ctx)?;
     host_io_bindings::install(lua, ctx)?;
@@ -229,6 +238,8 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
         enums::api_class_is_service("Workspace"),
     );
     install_legacy_globals(lua)?;
+    // The env logger's view of the VM, before any script runs.
+    envlog::vm_installed(lua)?;
     // Roblox locks the string metatable: getmetatable("") is
     // "The metatable is locked" (indexing strings still works).
     if let Ok(Some(mt)) = lua
@@ -425,6 +436,8 @@ mod connected_parts_tests;
 mod bindable_lifecycle_tests;
 #[cfg(test)]
 mod non_finite_writes_tests;
+#[cfg(test)]
+mod model_primary_part_tests;
 #[cfg(test)]
 mod gui_layout_memory_tests;
 #[cfg(test)]

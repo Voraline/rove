@@ -801,8 +801,18 @@ static size_t cleartable(lua_State* L, GCObject* l)
     return work;
 }
 
+// Rove env logger (rust-runtime-sys vm_envlog.cpp): an object whose address
+// Rust uses as a per-run identity is going; the address can be reused.
+extern "C" void rove_envlog_freeobj(global_State* g, GCObject* o);
+
 static void freeobj(lua_State* L, GCObject* o, lua_Page* page)
 {
+    if (LUAU_UNLIKELY(L->global->rovepins != NULL))
+    {
+        uint8_t tt = o->gch.tt;
+        if (tt == LUA_TFUNCTION || tt == LUA_TTABLE || tt == LUA_TUSERDATA || tt == LUA_TSTRING || tt == LUA_TBUFFER)
+            rove_envlog_freeobj(L->global, o);
+    }
     switch (o->gch.tt)
     {
     case LUA_TPROTO:
@@ -964,6 +974,18 @@ static void markfastpcalls(global_State* g)
 }
 
 // mark root set
+// Rove env logger: the run's pin lists keep what the hook saw alive until
+// the flush (vm_envlog.cpp). They are marked late in atomic(), after weak
+// tables were cleared, so a weak table forgets an object exactly when it
+// would without the logger: the pins change only when memory is freed.
+extern "C" void rove_envlog_markpins(global_State* g, void (*mark)(global_State*, GCObject*));
+
+static void rove_markpin(global_State* g, GCObject* o)
+{
+    if (iswhite(o))
+        reallymarkobject(g, o);
+}
+
 static void markroot(lua_State* L)
 {
     global_State* g = L->global;
@@ -1121,6 +1143,25 @@ static size_t atomic(lua_State* L)
     // remove collected objects from weak tables
     work += cleartable(L, g->weak);
     g->weak = NULL;
+
+    // Rove env logger: now the pins (see rove_markpin). What they reach
+    // stays alive this cycle; a weak table only they reach is cleared
+    // of what is still dead after their marking.
+    if (g->rovepins)
+    {
+        rove_envlog_markpins(g, rove_markpin);
+        work += propagateall(g);
+        g->gray = g->grayagain;
+        g->grayagain = NULL;
+        work += propagateall(g);
+        if (FFlag::LuauGcTraceUdata && g->embeddergc)
+        {
+            while (g->embeddergc(g->mainthread, embeddermarkref) != 0)
+                work += propagateall(g);
+        }
+        work += cleartable(L, g->weak);
+        g->weak = NULL;
+    }
 
 #ifdef LUAI_GCMETRICS
     g->gcmetrics.currcycle.atomictimeclear += recordGcDeltaTime(currts);

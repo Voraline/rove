@@ -20,6 +20,10 @@
 //! preview; every request gets exactly one reply. A session in AFK mode
 //! (`--join-only`) has no VM: its requests are answered at once with why.
 pub mod chat;
+/// `debug.*`: the script debugger for the user's own runs.
+pub mod debug;
+/// `envlog.*`: the env logger's runs (pages, summary, .lua, JSON, stop).
+pub mod envlog;
 /// `hud.*`: the CoreGui hotbar and chat settings for the 3D view's play mode.
 pub mod hud;
 /// `explore.*`: the game explorer (features wave C, C1).
@@ -27,6 +31,8 @@ pub mod explore;
 pub mod input;
 /// `scene.*`: the live 3D view's stream (features wave C, C2).
 pub mod scene;
+/// `voice.*`: voice chat (status, clips, push-to-talk, stop).
+pub mod voice;
 pub mod world;
 
 use crate::runtime_owner::Runtime;
@@ -67,6 +73,9 @@ pub struct Groups {
     pub explore: explore::State,
     pub scene: scene::State,
     pub hud: hud::State,
+    pub voice: voice::State,
+    pub debug: debug::State,
+    pub envlog: envlog::State,
 }
 
 pub struct LiveOps {
@@ -108,6 +117,9 @@ impl LiveOps {
             "explore": explore::CAPABLE,
             "scene": scene::CAPABLE,
             "hud": hud::CAPABLE,
+            "voice": voice_capability(),
+            "debug": debug::CAPABLE,
+            "envlog": envlog::CAPABLE,
             "presence_only": self.presence_only.load(Ordering::Acquire),
         })
     }
@@ -138,7 +150,7 @@ impl LiveOps {
             return self.reply(id, Err(PRESENCE_ONLY.into()));
         }
         let group = action.split('.').next().unwrap_or("");
-        if !matches!(group, "world" | "input" | "chat" | "explore" | "scene" | "hud") {
+        if !matches!(group, "world" | "input" | "chat" | "explore" | "scene" | "hud" | "voice" | "debug" | "envlog") {
             return self.reply(id, Err(format!("Unknown live action {action}")));
         }
         let Ok(mut queue) = self.queue.lock() else {
@@ -189,6 +201,9 @@ impl LiveOps {
                     "explore" => explore::run(&mut groups.explore, vm, verb, &request.args, &emit),
                     "scene" => scene::run(&mut groups.scene, vm, verb, &request.args, &emit),
                     "hud" => hud::run(&mut groups.hud, vm, verb, &request.args, &emit),
+                    "voice" => voice::run(&mut groups.voice, vm, verb, &request.args, &emit),
+                    "debug" => debug::run(&mut groups.debug, vm, verb, &request.args, &emit),
+                    "envlog" => envlog::run(&mut groups.envlog, vm, verb, &request.args, &emit),
                     _ => Err(format!("Unknown live action {}", request.action)),
                 }
             };
@@ -200,6 +215,9 @@ impl LiveOps {
             chat::tick(&mut groups.chat, vm, &emit);
             explore::tick(&mut groups.explore, vm, &emit);
             scene::tick(&mut groups.scene, vm, &emit);
+            voice::tick(&mut groups.voice, vm, &emit);
+            debug::tick(&mut groups.debug, vm, &emit);
+            envlog::tick(&mut groups.envlog, vm, &emit);
         }
     }
 
@@ -222,6 +240,10 @@ impl LiveOps {
             chat::reset(&mut groups.chat);
             explore::reset(&mut groups.explore);
             scene::reset(&mut groups.scene);
+            voice::reset(&mut groups.voice);
+            if let Some(event) = debug::reset(&mut groups.debug) {
+                self.event("debug", event);
+            }
         }
     }
 
@@ -245,6 +267,18 @@ impl LiveOps {
             (self.sink)(&bytes);
         }
     }
+}
+
+/// `voice` in `live.status` and telemetry (DESIGN §1.1).
+fn voice_capability() -> Value {
+    let (eligible, state) = crate::voice_ops::capability_state();
+    json!({
+        "compiled": cfg!(feature = "voice-listen-core"),
+        "enabled": crate::voice_ops::enabled(),
+        "send": crate::voice_ops::enabled() && crate::voice_ops::can_send(),
+        "eligible": eligible,
+        "state": if crate::voice_ops::enabled() { state } else { "off" },
+    })
 }
 
 #[cfg(test)]
@@ -302,6 +336,30 @@ mod tests {
         // Status answers at once with every group's flag; the two requests wait for the owner thread.
         assert_eq!(lines.len(), 1);
         assert!(lines[0]["data"]["explore"].is_boolean() && lines[0]["data"]["scene"].is_boolean(), "{}", lines[0]);
+    }
+
+    #[test]
+    fn voice_is_reported_and_routed() {
+        let _voice = crate::voice_ops::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = serde_json::from_str(include_str!("../../../tools/fixtures/rust-rewrite/compact/snapshot.json")).unwrap();
+        let mut vm = Runtime::new(fixture, 32).unwrap();
+        let (live, lines) = collector();
+        live.submit(json!({"op":"live","id":1,"action":"live.status"}), || true);
+        live.submit(json!({"op":"live","id":2,"action":"voice.status","args":{}}), || true);
+        live.submit(json!({"op":"live","id":3,"action":"voice.play","args":{"clip":"c_0123456789ab"}}), || true);
+        live.submit(json!({"op":"live","id":4,"action":"voice.stop","args":{}}), || true);
+        live.submit(json!({"op":"live","id":5,"action":"voice.telepathy","args":{}}), || true);
+        live.poll(&mut vm, true);
+        let lines = lines.lock().unwrap();
+        let by_id = |id: u64| lines.iter().find(|l| l["id"] == id).cloned().unwrap();
+        let cap = &by_id(1)["data"]["voice"];
+        assert_eq!(cap["compiled"], cfg!(feature = "voice-listen-core"), "{cap}");
+        // Not started with ROVE_VOICE=1: off, nothing can talk, stop still succeeds.
+        assert_eq!(cap["enabled"], false);
+        assert_eq!((by_id(2)["ok"].clone(), by_id(2)["data"]["state"].clone()), (json!(true), json!("off")));
+        assert!(by_id(3)["error"].as_str().unwrap().starts_with("voice_unavailable"), "{}", by_id(3));
+        assert_eq!(by_id(4)["data"], json!({"stopped": false}));
+        assert!(by_id(5)["error"].as_str().unwrap().starts_with("bad_request"));
     }
 
     #[test]
