@@ -13,6 +13,7 @@
 //! to 1 MB), "off", "deep" (8x the budgets).
 pub(crate) mod emit;
 pub(crate) mod graph;
+pub(crate) mod join;
 pub(crate) mod lift;
 pub(crate) mod roll;
 pub(crate) mod spill;
@@ -959,8 +960,129 @@ fn fn_name(g: &Graph, frame: u32) -> Option<String> {
 struct Helper {
     closure: u32,
     lf: Lifted,
+    /// Calls that went other ways at its branches (`join`), `lf` first.
+    variants: Vec<Lifted>,
     name: String,
     frames: Vec<u32>,
+}
+
+/// A function whose one-way branches `join` may put together: a few, none inside a while loop
+/// (an interpreter's dispatch branches at every op; join only rebuilds top-level if/else).
+fn joinable(lf: &Lifted) -> bool {
+    let mut sites: Vec<(u32, u32)> = Vec::new();
+    for s in &lf.stmts {
+        if s.k == lift::SK::Guard && s.aux != 2 {
+            if s.wloop {
+                return false;
+            }
+            if !sites.contains(&(s.proto, s.pc)) {
+                sites.push((s.proto, s.pc));
+                if sites.len() > 4 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Calls (of `all`, not in `have`) that took one of the function's own branches a way none of
+/// `have` did, up to `max`: the other arms for `join`.
+fn other_ways(g: &Graph, all: &[u32], have: &[u32], max: usize) -> Vec<u32> {
+    let own = |f: u32| -> Vec<(u32, u32)> {
+        let fr = &g.frames[f as usize];
+        if fr.first == NONE || fr.last == NONE || fr.unwound {
+            return Vec::new();
+        }
+        (fr.first..=fr.last).filter_map(|n| g.nodes.get(n as usize)).filter(|nd| nd.kind == graph::K::Guard && nd.frame == f && nd.x != 2).map(|nd| (nd.pc, nd.x)).collect()
+    };
+    let mut seen: HashSet<(u32, u32)> = have.iter().flat_map(|f| own(*f)).collect();
+    let pcs: HashSet<u32> = seen.iter().map(|x| x.0).collect();
+    let mut out = Vec::new();
+    let mut work = 0u64;
+    for &f in all {
+        if out.len() >= max || work > 4_000_000 {
+            break;
+        }
+        if have.contains(&f) {
+            continue;
+        }
+        let fr = &g.frames[f as usize];
+        work += fr.last.saturating_sub(fr.first) as u64;
+        let pairs = own(f);
+        if pairs.iter().any(|p| pcs.contains(&p.0) && !seen.contains(p)) {
+            seen.extend(pairs);
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// Writes a function from the variants of its calls: one text (`join`) when they differ only
+/// at top-level branches, else the first's (and false).
+fn write_merged(g: &Graph, lfs: &[Lifted], nm: &mut Names, name: &str) -> (emit::FnText, roll::Rolled, Lifted, bool) {
+    let nm0 = nm.clone();
+    let (t0, rl0, lf0) = write_fn(g, &lfs[0], nm, name);
+    if lfs.len() < 2 || t0.guards.is_empty() {
+        return (t0, rl0, lf0, lfs.len() < 2);
+    }
+    let mut texts = vec![t0.clone()];
+    let mut all = nm.clone();
+    // One call per way through its branches (the same ways give the same text, or a text join cannot fix).
+    let ways = |l: &Lifted| -> Vec<(u32, u32, u32)> {
+        let mut v: Vec<(u32, u32, u32)> = l.stmts.iter().filter(|s| s.k == lift::SK::Guard && s.aux != 2).map(|s| (s.proto, s.pc, s.aux)).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let mut seen = vec![ways(&lfs[0])];
+    for lf in &lfs[1..] {
+        let w = ways(lf);
+        if seen.contains(&w) || seen.len() >= 8 || over() {
+            continue;
+        }
+        seen.push(w);
+        let mut ni = nm0.clone();
+        let (t, _, _) = write_fn(g, lf, &mut ni, name);
+        // What it named must agree with the first's.
+        for (n, v) in &ni.consts {
+            match all.consts.iter().find(|(m, _)| m == n) {
+                Some((_, w)) if w == v => {}
+                Some(_) => return (t0, rl0, lf0, false),
+                None if all.used.contains(n) && !nm0.used.contains(n) => return (t0, rl0, lf0, false),
+                None => all.consts.push((n.clone(), v.clone())),
+            }
+        }
+        for (k, v) in &ni.tables {
+            match all.tables.get(k) {
+                Some(w) if w != v => return (t0, rl0, lf0, false),
+                Some(_) => {}
+                None => {
+                    all.tables.insert(*k, v.clone());
+                }
+            }
+        }
+        for (k, v) in &ni.states {
+            match all.states.get(k) {
+                Some(w) if w != v => return (t0, rl0, lf0, false),
+                Some(_) => {}
+                None => {
+                    all.states.insert(*k, v.clone());
+                }
+            }
+        }
+        all.used.extend(ni.used.iter().cloned());
+        if !texts.iter().any(|x| x.lines == t.lines) {
+            texts.push(t);
+        }
+    }
+    match join::merge(&texts) {
+        Some(m) => {
+            *nm = all;
+            (m, rl0, lf0, true)
+        }
+        None => (t0, rl0, lf0, false),
+    }
 }
 
 fn subtree(ix: &Index, f: u32) -> Vec<u32> {
@@ -1140,46 +1262,65 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         if over() {
             return None;
         }
-        let hframes: Vec<u32> = inner.iter().copied().filter(|x| g.frames[*x as usize].closure == *hc && g.frames[*x as usize].rets.is_some()).take(12).collect();
+        let all: Vec<u32> = inner.iter().copied().filter(|x| g.frames[*x as usize].closure == *hc && g.frames[*x as usize].rets.is_some()).collect();
+        let mut hframes: Vec<u32> = all.iter().copied().take(12).collect();
+        // (and calls that went another way at one of its branches)
+        hframes.extend(other_ways(g, &all, &hframes, 6));
         if hframes.is_empty() {
             continue;
         }
-        let mut texts: Vec<Vec<String>> = Vec::new();
-        let mut first: Option<Lifted> = None;
+        // Each call's text; calls that went other ways at a branch are joined (AES's xtime).
+        let mut variants: Vec<(Lifted, emit::FnText)> = Vec::new();
         let mut ok = true;
+        let (mut min_score, mut max_score, mut any_data) = (u32::MAX, 0u32, false);
         for hf in &hframes {
             let Some(lf) = lift(g, ix, *hf, &helpers, 2_000_000) else {
                 ok = false;
                 break;
             };
-            if lf.stmts.len() > MAX_STMTS {
+            if lf.stmts.len() > MAX_STMTS || lf.outputs.is_empty() || !lf.opaque.is_empty() {
                 ok = false;
                 break;
             }
-            if lf.score < 3 || lf.outputs.is_empty() || !lf.opaque.is_empty() || lf.outputs.iter().all(|o| matches!(o, lift::Ex::Lit(_))) {
-                ok = false;
-                break;
-            }
+            min_score = min_score.min(lf.score);
+            max_score = max_score.max(lf.score);
+            any_data |= !lf.outputs.iter().all(|o| matches!(o, lift::Ex::Lit(_)));
             let mut nm = Names::new();
             nm.helpers = hlist.iter().map(|h| h.name.clone()).collect();
-            let (t, _, _) = write_fn(g, &lf, &mut nm, "f");
-            if !t.branches.is_empty() {
+            if over() {
                 ok = false;
                 break;
             }
-            texts.push(t.lines);
-            if first.is_none() {
-                first = Some(lf);
+            let (t, _, _) = write_fn(g, &lf, &mut nm, "f");
+            // (a branch join cannot fix: no helper, as before, and the rest are not written)
+            if !t.branches.is_empty() && !joinable(&lf) {
+                ok = false;
+                break;
+            }
+            if !variants.iter().any(|(_, u)| u.lines == t.lines) {
+                variants.push((lf, t));
             }
         }
-        if !ok || texts.iter().any(|t| *t != texts[0]) {
+        if !ok || !any_data || variants.is_empty() {
             continue;
         }
-        let lf = first.unwrap();
+        if variants.len() == 1 {
+            if min_score < 3 || !variants[0].1.branches.is_empty() {
+                continue;
+            }
+        } else {
+            let texts: Vec<emit::FnText> = variants.iter().map(|v| v.1.clone()).collect();
+            match join::merge(&texts) {
+                Some(m) if m.branches.is_empty() && max_score >= 2 => {}
+                _ => continue,
+            }
+        }
+        let variants: Vec<Lifted> = variants.into_iter().map(|v| v.0).collect();
+        let lf = variants[0].clone();
         let idx = hlist.len() as u32;
         helpers.insert(*hc, idx);
         let name = fn_name(g, hframes[0]).unwrap_or_else(|| format!("helper{}", idx + 1));
-        hlist.push(Helper { closure: *hc, lf, name, frames: hframes });
+        hlist.push(Helper { closure: *hc, lf, variants, name, frames: hframes });
     }
     slow("helper search", th);
     // The root's invocations. The first one over the limit ends it (the other eleven were lifted
@@ -1202,6 +1343,21 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         }
     }
     slow("root lifts", tl);
+    // A branch on the data: calls that went the other way, for `join` (kept only if it joins).
+    let nrec = lifted.len();
+    if lifted.first().is_some_and(|l| l.stmts.iter().any(|s| s.k == lift::SK::Guard && s.aux != 2) && joinable(l)) {
+        let have: Vec<u32> = frames.iter().take(12).copied().collect();
+        let all: Vec<u32> = (0..g.frames.len() as u32).filter(|f| g.frames[*f as usize].closure == closure && g.frames[*f as usize].rets.is_some()).collect();
+        for f in other_ways(g, &all, &have, 6) {
+            if over() {
+                break;
+            }
+            // (as large as the recorded ones may be; a larger one is not written out)
+            if let Some(lf) = lift(g, ix, f, &helpers, 4_000_000).filter(|lf| lf.stmts.len() <= MAX_STMTS) {
+                lifted.push(lf);
+            }
+        }
+    }
     // A captured table without a name whose values came from math.random: "keys".
     let entry0 = g.frames[root as usize].first;
     let mut lifted = lifted;
@@ -1218,7 +1374,7 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
                 }
             }
         }
-        for lf in lifted.iter_mut().chain(hlist.iter_mut().map(|h| &mut h.lf)) {
+        for lf in lifted.iter_mut().chain(hlist.iter_mut().flat_map(|h| std::iter::once(&mut h.lf).chain(h.variants.iter_mut()))) {
             for (tid, n) in &name_for {
                 lf.table_names.entry(*tid).or_insert_with(|| n.clone());
             }
@@ -1248,13 +1404,17 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     let mut rolled_loops: Vec<(String, Vec<(u32, String)>)> = Vec::new();
     let mut texts_lf: Vec<(String, Lifted, roll::Rolled)> = Vec::new();
     for h in &hlist {
-        let (t, rl, lfx) = write_fn(g, &h.lf, &mut nm, &h.name.clone());
+        let (t, rl, lfx, _) = write_merged(g, &h.variants, &mut nm, &h.name.clone());
         rolled_loops.push((h.name.clone(), t.loops.clone()));
         fns.push(t);
         texts_lf.push((h.name.clone(), lfx, rl));
     }
     let tw = Instant::now();
-    let (rt, rrl, lfx) = write_fn(g, &lf0, &mut nm, &root_fn);
+    let (rt, rrl, lfx, joined) = if lifted.len() > 1 { write_merged(g, &lifted, &mut nm, &root_fn) } else { let (a, b, c) = write_fn(g, &lf0, &mut nm, &root_fn); (a, b, c, true) };
+    if !joined {
+        // (the calls that went another way stay out: the first's text replays the recorded ones)
+        lifted.truncate(nrec);
+    }
     slow("write_fn root", tw);
     rolled_loops.push((root_fn.clone(), rt.loops.clone()));
     texts_lf.push((root_fn.clone(), lfx, rrl));

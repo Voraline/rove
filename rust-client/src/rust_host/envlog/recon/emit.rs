@@ -8,6 +8,7 @@ use super::graph::{arith, lop, Graph, NodeId, Val, K, NONE, T_BOOL, T_NIL, T_NUM
 use super::lift::{Ex, Lifted, TabOrigin, SK};
 use super::roll::{Gx, Item, Rolled};
 
+#[derive(Clone)]
 pub struct Names {
     pub tables: HashMap<u32, String>,
     pub states: HashMap<u32, String>,
@@ -140,6 +141,7 @@ fn arith_prec(op: u8) -> (u8, bool) {
 }
 
 /// A function's text.
+#[derive(Clone)]
 pub struct FnText {
     pub lines: Vec<String>,
     pub params: Vec<String>,
@@ -155,6 +157,20 @@ pub struct FnText {
     pub loops: Vec<(u32, String)>,
     /// Loop ends guessed from a length (no VM loop to read the limit from).
     pub guesses: Vec<String>,
+    /// The one-way branches as written (their assert lines), for `join`.
+    pub guards: Vec<GuardLine>,
+}
+
+/// A one-way branch's assert in a function's text.
+#[derive(Clone, Debug)]
+pub struct GuardLine {
+    /// Index of its `assert(...)` line in `FnText::lines`.
+    pub line: usize,
+    pub proto: u32,
+    pub pc: u32,
+    /// The condition on the recorded path, and the other way's.
+    pub cond: String,
+    pub other: String,
 }
 
 struct Em<'a> {
@@ -176,6 +192,7 @@ struct Em<'a> {
     tmp: HashMap<u32, String>,
     lines: Vec<String>,
     branches: Vec<(u32, String)>,
+    guards: Vec<GuardLine>,
     opaque: Vec<String>,
     tables: Vec<u32>,
     states: Vec<u32>,
@@ -202,6 +219,7 @@ pub fn emit_fn(g: &Graph, lf: &Lifted, rl: &Rolled, nm: &mut Names, name: &str, 
         tmp: HashMap::new(),
         lines: Vec::new(),
         branches: Vec::new(),
+        guards: Vec::new(),
         opaque: Vec::new(),
         tables: Vec::new(),
         states: Vec::new(),
@@ -240,6 +258,11 @@ pub fn emit_fn(g: &Graph, lf: &Lifted, rl: &Rolled, nm: &mut Names, name: &str, 
         nstmts: em.nstmts,
         loops: em.loops,
         guesses: em.guesses,
+        // (one line on: the header)
+        guards: em.guards.into_iter().map(|mut x| {
+            x.line += 1;
+            x
+        }).collect(),
     }
 }
 
@@ -709,7 +732,9 @@ impl<'a> Em<'a> {
                 }
                 let line = self.line_of(t);
                 let cond = self.guard_cond(t, s.aux == 1);
+                let other = self.guard_cond(t, s.aux != 1);
                 self.line(format!("-- branch (L{line}): only this way in the recorded calls; the other path never ran"));
+                self.guards.push(GuardLine { line: self.lines.len(), proto: s.proto, pc: s.pc, cond: cond.clone(), other });
                 self.line(format!("assert({cond}, \"a path the trace never saw (L{line})\")"));
                 self.branches.push((line, cond));
                 return;

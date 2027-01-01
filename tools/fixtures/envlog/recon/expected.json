@@ -229,13 +229,21 @@
             "pvmify",
             "pmedium"
         ],
-        "verify": [],
+        "verify": [
+            "plain",
+            "1l",
+            "vm"
+        ],
         "alg": [
             "base64",
             "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210-_"
         ],
         "pvmify_alg": [],
-        "pmedium_alg": []
+        "pmedium_alg": [],
+        "plain_verified_fns": [
+            "fn_L4",
+            "fn_L19"
+        ]
     },
     "r08-aes128": {
         "variants": [
@@ -245,7 +253,11 @@
             "pvmify",
             "pmedium"
         ],
-        "verify": [],
+        "verify": [
+            "plain",
+            "1l",
+            "vm"
+        ],
         "alg": [
             "AES-128"
         ],
@@ -255,7 +267,13 @@
             "0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36"
         ],
         "pmedium_alg": [],
-        "pmedium_structure": []
+        "pmedium_structure": [],
+        "verified_fns": [
+            "encryptBlock",
+            "expandKey"
+        ],
+        "pvmify_verified_fns": [],
+        "pmedium_verified_fns": []
     },
     "r09-branch-trap": {
         "variants": [
