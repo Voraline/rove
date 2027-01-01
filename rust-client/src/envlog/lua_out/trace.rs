@@ -55,6 +55,7 @@ pub(crate) fn call_text(c: &CryptoLog, call: &TraceCall, names: &mut Namer) -> S
     let ret = |names: &mut Namer| -> String {
         match (&call.ret, call.status) {
             (Some(r), _) if !r.is_empty() => format!(" --> {}", r.iter().map(|v| names.val(v)).collect::<Vec<_>>().join(", ")),
+            (_, CallStatus::Ok) if call.unused && call.kind == TraceKind::Script => " (results not used)".into(),
             (_, CallStatus::Ok) => String::new(),
             (_, CallStatus::Errored) => " --> error".into(),
             (_, CallStatus::Open) => " (still running when the log ended)".into(),

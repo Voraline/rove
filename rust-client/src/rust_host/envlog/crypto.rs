@@ -380,7 +380,10 @@ fn conv(run: &Run, st: &mut State, items: &[TapItem], pool: &[u8], vals: &[LValu
         }
         LValue::Function(f) => {
             let ptr = f.to_pointer() as usize;
-            TVal::Func { name: run.names.get(&ptr).map(|n| n.name.clone()), line: -1 }
+            // Where it was defined (a closure's line; -1 for a C function).
+            let info = f.info();
+            let line = if info.what == "C" { -1 } else { info.line_defined.map_or(-1, |l| l as i32) };
+            TVal::Func { name: run.names.get(&ptr).map(|n| n.name.clone()), line }
         }
         other => TVal::Other { ty: other.type_name().to_string() },
     }
@@ -470,6 +473,7 @@ pub(crate) fn drain(lua: &Lua, run: &mut Run) {
             ret: None,
             status: if kind == TraceKind::Write { CallStatus::Ok } else { CallStatus::Open },
             after: Vec::new(),
+            unused: false,
         };
         if secret || call.parent.is_some_and(|p| st.secret.contains(&p)) {
             st.secret.insert(r.id);
@@ -494,10 +498,13 @@ pub(crate) fn drain(lua: &Lua, run: &mut Run) {
                 c.after.push((k as u32, v));
             }
         }
-        c.status = status_of(x.status);
+        c.status = status_of(x.status & 0xff);
+        // TS_UNUSED: the call's results were not kept (a statement call:
+        // the VM drops them before the tap could read them).
+        c.unused = x.status & 0x100 != 0;
         if c.status == CallStatus::Dropped {
             c.ret = None;
-        } else if x.status == 1 {
+        } else if x.status & 0xff == 1 {
             c.ret = Some(ret);
         }
         if secret {

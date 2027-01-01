@@ -40,6 +40,7 @@ enum RoveTapStatus : uint8_t
     TS_NEVER = 5,
 };
 
+#define TS_UNUSED 0x100u // flag on a result status: the script did not keep the results
 #define TAP_F_NAMECALL 1
 #define TAP_F_FAST 2
 #define TAP_F_SAMPLE 4 // kept past the budget (a sample)
@@ -1086,6 +1087,8 @@ static void tap_close(RoveEnvlog* E, lua_State* L, RoveThread* t, const RovePend
     RoveTapRes r;
     r.id = id;
     r.status = status == RES_OK ? TS_OK : status == RES_ERRORED ? TS_ERRORED : status == RES_DROP ? TS_DROP : status == RES_NEVER ? TS_NEVER : TS_LOST;
+    if (status == RES_OK && p.nres == 0)
+        r.status |= TS_UNUSED; // a statement call: its results were dropped before the tap could read them
     r.r0 = uint32_t(T->items.size());
     r.nr = 0;
     r.p0 = 0;

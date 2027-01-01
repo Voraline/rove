@@ -87,3 +87,26 @@ fn closed_threads_never_return_and_coroutine_errors_are_not_uncaught() {
     let killed = log.threads.iter().filter(|t| matches!(t.ended, Some(ThreadResult::Killed))).count();
     assert_eq!(killed, 2, "{:?}", log.threads);
 }
+
+/// #14: a statement call's results were dropped before the trace could read them: "not used",
+/// not "nothing"; more than three results show; a returned closure shows where it was defined.
+#[test]
+fn unused_results_are_not_nothing_and_all_results_show() {
+    let src = "local function counter()\n\
+        local n = 0\n\
+        return function(step) n = n + (step or 1) return n end\n\
+        end\n\
+        local c1 = counter()\n\
+        c1(5)\n\
+        local function va(...) return ... end\n\
+        print(va(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))\n\
+        print(c1())\n";
+    let (log, lua) = run(src, json!({}), 3, 0);
+    let c = log.crypto.as_deref().expect("crypto report");
+    let f = c.functions.join("\n");
+    assert!(f.contains("(5) --> (results not used, not recorded)"), "{f}");
+    assert!(f.contains("--> 1, 2, 3, 4, 5, 6, 7, 8, … 2 more"), "{f}");
+    assert!(f.contains("--> function (line 3)"), "{f}");
+    assert!(!f.contains("line -1"), "{f}");
+    assert!(lua.contains("function_L3(5) -- L6 script function (line 3) (results not used)"), "{lua}");
+}
