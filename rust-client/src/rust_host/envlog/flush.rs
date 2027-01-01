@@ -101,6 +101,9 @@ pub(crate) struct FlushState {
     pending: HashMap<u32, PendingEv>,
     pub end_messages: HashMap<u32, Option<String>>,
     alive: HashSet<u32>,
+    /// The last coroutine.close / task.cancel call ("coroutine.close at
+    /// L3"): the thread it ends (REC_END killed, right after) says so.
+    closing: Option<String>,
     closure_chunk: HashMap<usize, u32>,
     site_counts: HashMap<Site, u64>,
     /// Over-budget events folded since the last kept event, per site. They
@@ -676,6 +679,9 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     Callee::Method { method: m, .. } => Some(m.clone()),
                     _ => method.clone(),
                 };
+                if let Some(n) = name.as_deref().map(super::canonical).filter(|n| matches!(*n, "coroutine.close" | "task.cancel")) {
+                    run.flush.closing = Some(if caller.line > 0 { format!("{n} at L{}", caller.line) } else { n.to_owned() });
+                }
                 // pcall(f, …) / xpcall(f, h, …) running a script function:
                 // what the function does until the call returns ran inside it.
                 if matches!(name.as_deref().map(super::canonical), Some("pcall" | "xpcall" | "ypcall")) {
@@ -853,7 +859,21 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 };
                 if let Some(m) = message.as_deref().filter(|_| r.aux != 0 && r.aux != 2) {
                     let text = redact_text(run, m);
-                    done.push((order, Event { seq: 0, t_us: r.t_us, tid: r.tid, cat: Category::Errors, caller: Caller::default(), kind: EventKind::Error { message: text, uncaught: true, traceback_line: None }, flags: vec![], note: None, waited_us: None, errored: None }));
+                    // A coroutine's error goes back to its resumer
+                    // (coroutine.resume returns it, a wrap raises it in the
+                    // caller): not an uncaught error.
+                    let uncaught = !matches!(run.flush.threads.get(&r.tid).map(|t| t.how), Some(SpawnHow::CoroutineCreate | SpawnHow::CoroutineWrap));
+                    done.push((order, Event { seq: 0, t_us: r.t_us, tid: r.tid, cat: Category::Errors, caller: Caller::default(), kind: EventKind::Error { message: text, uncaught, traceback_line: None }, flags: vec![], note: None, waited_us: None, errored: None }));
+                }
+                // Closed by the script (coroutine.close / task.cancel): the
+                // calls it was waiting in never returned because of that.
+                if r.aux == 2 {
+                    let by = run.flush.closing.take().unwrap_or_else(|| "the script".to_owned());
+                    for (_, e) in done.iter_mut().rev().take_while(|(_, e)| e.tid == r.tid) {
+                        if let Some(n) = e.note.as_mut().filter(|n| n.ends_with("never returned")) {
+                            n.push_str(&format!(": {by} closed its thread"));
+                        }
+                    }
                 }
                 run.builder.thread_end(r.tid, result.clone());
                 done.push((order, Event { seq: 0, t_us: r.t_us, tid: r.tid, cat: Category::Tasks, caller: Caller::default(), kind: EventKind::ThreadEnd { result }, flags: vec![], note: None, waited_us: None, errored: None }));
@@ -1484,11 +1504,11 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
             if !more && call_name != "coroutine.yield" {
                 // The common case: one event, moved (no copies).
                 let kind = EventKind::Call { callee, self_, args, ret: ok.then_some(values), api };
-                done.push((order, mk(kind, flags, note, if ok { None } else { errored.or(Some("error".into())) })));
+                done.push((order, mk(kind, flags, note, if ok || status == raw::RES_NEVER { None } else { errored.or(Some("error".into())) })));
                 return;
             }
             let kind = EventKind::Call { callee, self_, args: args.clone(), ret: ok.then(|| values.clone()), api };
-            let mut ev = mk(kind, flags, note, if ok { None } else { errored.or(Some("error".into())) });
+            let mut ev = mk(kind, flags, note, if ok || status == raw::RES_NEVER { None } else { errored.or(Some("error".into())) });
             done.push((order, ev.clone()));
             for mut load in p.loads {
                 if let EventKind::Load { origin, sha256, .. } = &mut load {

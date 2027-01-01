@@ -2091,7 +2091,8 @@ extern "C" void rove_envlog_thread_end(lua_State* L, int status)
     {
         RovePending p = t->pending.back();
         t->pending.pop_back();
-        close_pending(E, L, t, p, status == 0 ? RES_NEVER : RES_ERRORED, nullptr);
+        // 2: closed by the script (coroutine.close / task.cancel): the calls it waited in never return.
+        close_pending(E, L, t, p, status == 0 || status == 2 ? RES_NEVER : RES_ERRORED, nullptr);
     }
     L->rovecalls &= ~ROVE_THREAD_ENVPENDING;
     RoveEnvRec* r = new_rec(E, L, REC_END, t->tid, nullptr);

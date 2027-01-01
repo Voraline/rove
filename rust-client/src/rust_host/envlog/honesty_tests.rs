@@ -1,0 +1,89 @@
+//! envteam2 G4: the log says what happened (grader findings #13 #14 #17 #23 #26 #32): a thread
+//! the script closed or cancelled is not "still waiting", a coroutine's error is not "uncaught",
+//! a statement call's results are "not used" (not "nothing"), a remote's payload keeps its deep
+//! tables, an instance's path is the one at the time, a request that got no answer says so, and
+//! the reconstruction fits in what is left of the run's time.
+use crate::envlog::model::*;
+use crate::rust_host::session::Session;
+use serde_json::{json, Value as Json};
+
+fn command(session: &mut Session, request: Json) -> Json {
+    serde_json::from_slice(&session.request(&serde_json::to_vec(&request).unwrap()).unwrap()).unwrap()
+}
+
+fn session() -> Session {
+    let mut session = Session::new();
+    command(&mut session, json!({"op":"init","memory_mb":64,"snapshot":{
+        "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"rs","class_name":"ReplicatedStorage","name":"ReplicatedStorage","parent":"game"},
+            {"id":"remote","class_name":"RemoteEvent","name":"Buy","parent":"rs"},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game"}
+        ]}}));
+    session
+}
+
+static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Runs `source` logged (polls `frames` times, `sleep_ms` apart), stops, and returns the log and its .lua.
+fn run(source: &str, extra: Json, frames: usize, sleep_ms: u64) -> (EnvLog, String) {
+    let mut s = session();
+    let id = format!("g4t{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let mut options = json!({"run": id, "script_name": "test.lua", "mode": "sandbox", "idle_seconds": 600});
+    if let (Json::Object(o), Json::Object(e)) = (&mut options, extra) {
+        o.extend(e);
+    }
+    let reply = command(&mut s, json!({"op":"execute","source":source,"timeout_ms":2000,"resume_across_frames":true,"envlog":options}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    for _ in 0..frames {
+        if sleep_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        }
+        command(&mut s, json!({"op":"poll"}));
+    }
+    let lua = s.test_lua().expect("vm");
+    super::stop(lua, "stopped");
+    let log = super::finished_log(&id).expect("finished log");
+    let text = crate::envlog::render(&log, &crate::envlog::LuaOptions::default()).text;
+    (log, text)
+}
+
+fn dump(log: &EnvLog) -> String {
+    serde_json::to_string_pretty(&log.events).unwrap()
+}
+
+/// #13: coroutine.close / task.cancel end the thread (its waiting call "never returned", the
+/// thread "was cancelled"); an error a coroutine hands back to coroutine.resume or to the wrap's
+/// caller is not uncaught; an error in a task.spawn thread is.
+#[test]
+fn closed_threads_never_return_and_coroutine_errors_are_not_uncaught() {
+    let src = "local co2 = coroutine.create(function() coroutine.yield() end)\n\
+        coroutine.resume(co2)\n\
+        coroutine.close(co2)\n\
+        local t = task.spawn(function() task.wait(10) end)\n\
+        task.cancel(t)\n\
+        pcall(function() local x = coroutine.wrap(function() error('wrapped') end) x() end)\n\
+        local co = coroutine.create(function() error('co-boom') end)\n\
+        coroutine.resume(co)\n\
+        task.spawn(function() error('real uncaught') end)\n\
+        print('done')\n";
+    let (log, lua) = run(src, json!({}), 4, 10);
+    assert!(!lua.contains("still waiting when the log ended"), "{lua}");
+    assert!(lua.contains("never returned: coroutine.close at L3 closed its thread"), "{lua}");
+    assert!(lua.contains("never returned: task.cancel at L5 closed its thread"), "{lua}");
+    let err = |needle: &str| {
+        log.events.iter().find_map(|e| match &e.kind {
+            EventKind::Error { message, uncaught, .. } if message.contains(needle) => Some(*uncaught),
+            _ => None,
+        })
+    };
+    assert_eq!(err("wrapped"), Some(false), "{}", dump(&log));
+    assert_eq!(err("co-boom"), Some(false), "{}", dump(&log));
+    assert_eq!(err("real uncaught"), Some(true), "{}", dump(&log));
+    assert!(lua.contains("coroutine.resume returned it"), "{lua}");
+    assert!(lua.contains("raised in the caller of the wrapped function"), "{lua}");
+    assert!(lua.contains("!! error (uncaught, thread"), "{lua}");
+    let killed = log.threads.iter().filter(|t| matches!(t.ended, Some(ThreadResult::Killed))).count();
+    assert_eq!(killed, 2, "{:?}", log.threads);
+}

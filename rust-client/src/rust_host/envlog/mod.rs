@@ -29,6 +29,8 @@ mod identity_tests;
 mod crypto_tests;
 #[cfg(test)]
 mod toggle_tests;
+#[cfg(test)]
+mod honesty_tests;
 
 use crate::envlog::{builder::EnvLogBuilder, model::*, redact::SecretMatcher};
 use mlua::{Function, Lua, Table, Thread, Value};
@@ -301,6 +303,19 @@ pub(crate) fn traced_raw(state: *mut mlua::ffi::lua_State) -> bool {
     }
     // rovecalls sits right after `singlestep` (lstate.h): use the C side.
     unsafe { raw::rove_envlog_tid(state) != 0 }
+}
+
+/// task.cancel on a suspended logged thread (it closes through the
+/// original coroutine.close, not the wrapper that reports it): the thread
+/// ends killed and the calls it waited in never return.
+pub(crate) fn thread_cancelled(lua: &Lua, thread: &Thread) {
+    let state = thread.to_pointer() as *mut mlua::ffi::lua_State;
+    if !traced_raw(state) || thread.status() != mlua::thread::ThreadStatus::Resumable {
+        return;
+    }
+    unsafe {
+        let _ = lua.exec_raw::<()>((), |_| raw::rove_envlog_thread_end(state, 2));
+    }
 }
 
 /// Whether the code calling into Rust right now (inside a callback, the
