@@ -109,6 +109,8 @@ pub fn render(log: &EnvLog, opts: &LuaOptions) -> LuaOutput {
 }
 
 fn render_here(log: &EnvLog, opts: &LuaOptions) -> LuaOutput {
+    let widened = analyze::widen_metatables(log);
+    let log = widened.as_ref().unwrap_or(log);
     let an = analyze::analyze(log, &opts.executor_names);
     let mut bad: HashSet<u64> = HashSet::new();
     let mut banned: HashSet<String> = HashSet::new();

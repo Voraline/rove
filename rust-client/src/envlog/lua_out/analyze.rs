@@ -302,6 +302,79 @@ fn line_of(e: &Event) -> i32 {
 /// its caller's thread), never a real thread.
 pub const SYNTH_TID: u32 = 0x4000_0000;
 
+/// A metatable the script filled in after `setmetatable(t, mt)` (the log
+/// shows `mt` empty at the call, and later, in another value's snapshot,
+/// with `__call` / `__index` / `__newindex` set): those seen later are put
+/// into the call's `mt`, so the .lua's `setmetatable({}, {...})` has them and
+/// `t(...)`, `t.x`, `t.x = v` run them on replay (the owner's OB test: OB_06
+/// `t("print", ...)` called an empty table). Keys the call already had are
+/// kept as they were. `None` when no metatable changed (no copy of the log).
+pub fn widen_metatables(log: &EnvLog) -> Option<EnvLog> {
+    // Metatable vid -> where setmetatable got it, with the keys it had.
+    let mut at_call: HashMap<Vid, HashSet<String>> = HashMap::new();
+    for e in &log.events {
+        if let EventKind::Call { callee, args, .. } = &e.kind {
+            if canonical_name(callee) == Some("setmetatable") {
+                if let Some(Value::Table { vid, hash, .. }) = args.get(1) {
+                    let keys = hash.iter().filter_map(|(k, _)| if let Value::Str { s, .. } = k { Some(s.clone()) } else { None }).collect();
+                    at_call.entry(*vid).or_insert(keys);
+                }
+            }
+        }
+    }
+    if at_call.is_empty() {
+        return None;
+    }
+    // Metamethods (script functions) seen later in a snapshot of the same
+    // metatable, first snapshot of each key.
+    let mut later: HashMap<Vid, Vec<(Value, Value)>> = HashMap::new();
+    let mut vals = Vec::new();
+    for e in &log.events {
+        vals.clear();
+        event_values(&e.kind, &mut vals);
+        for v in vals.iter() {
+            walk_value(v, &mut |x| {
+                let Value::Table { mt: Some(m), .. } = x else { return };
+                let Value::Table { vid, hash, .. } = &**m else { return };
+                let Some(had) = at_call.get(vid) else { return };
+                for (k, f) in hash {
+                    let Value::Str { s, .. } = k else { continue };
+                    // Only those a logged statement runs on replay (a call
+                    // of the table, a read or write of a field); an operator's
+                    // (__concat, __sub, ...) run stays where it ran.
+                    if !matches!(s.as_str(), "__call" | "__index" | "__newindex") || had.contains(s) || !matches!(f, Value::Func { kind: crate::envlog::model::FuncKind::Script, .. }) {
+                        continue;
+                    }
+                    let l = later.entry(*vid).or_default();
+                    if !l.iter().any(|(k2, _)| k2 == k) {
+                        l.push((k.clone(), f.clone()));
+                    }
+                }
+            });
+        }
+    }
+    if later.is_empty() {
+        return None;
+    }
+    let mut out = log.clone();
+    let mut done: HashSet<Vid> = HashSet::new();
+    for e in out.events.iter_mut() {
+        if let EventKind::Call { callee, args, .. } = &mut e.kind {
+            if canonical_name(callee) != Some("setmetatable") {
+                continue;
+            }
+            if let Some(Value::Table { vid, hash, .. }) = args.get_mut(1) {
+                if let Some(l) = later.get(vid) {
+                    if done.insert(*vid) {
+                        hash.extend(l.iter().cloned());
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     let mut a = Analysis { root_tid: 1, ..Default::default() };
     let events = &log.events;

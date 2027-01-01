@@ -246,3 +246,50 @@ fn a_value_from_an_index_with_a_logged_body_stays_in_the_call() {
     let t = &out.text;
     assert!(t.contains("print(\"QA_05 idx\", proxy[\"]]\"])"), "{t}");
 }
+
+/// Owner's OB test (OB_06): `setmetatable({}, mt)` with `mt` empty at the
+/// call and `mt.__call` set after it (the log sees it only in a later
+/// snapshot): the .lua's metatable has the __call, so `t("print", ...)`
+/// runs its body on replay instead of calling an empty table.
+#[test]
+fn a_metamethod_set_after_setmetatable_is_in_the_metatable() {
+    let mut b = B::new("mtcall.lua");
+    let callf = func(20, Some("x"), 3, &[]);
+    let t = Value::Table { vid: 10, array: vec![], hash: vec![], more: 0, depth_cut: false, mt: None };
+    let mt0 = Value::Table { vid: 11, array: vec![], hash: vec![], more: 0, depth_cut: false, mt: None };
+    let mt1 = Value::Table { vid: 11, array: vec![], hash: vec![(s("__call"), callf.clone())], more: 0, depth_cut: false, mt: None };
+    let t1 = Value::Table { vid: 10, array: vec![], hash: vec![], more: 0, depth_cut: false, mt: Some(Box::new(mt1)) };
+    b.ev(1, 2, call(builtin("setmetatable"), None, vec![t.clone(), mt0], Some(vec![t.clone()])));
+    b.ev(1, 4, call(builtin("type"), None, vec![t1], Some(vec![s("table")])));
+    b.ev(1, 5, call(Callee::Unknown { vid: 10 }, None, vec![s("print"), s("OB_06 call operator")], Some(vec![])));
+    let e = b.ev(1, 3, call(builtin("print"), None, vec![s("OB_06 call operator")], None));
+    e.caller.closure = Some(20);
+    e.caller.within = Some(20);
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("setmetatable({}, {__call = "), "{t}");
+    assert!(t.contains("proxy(\"print\", \"OB_06 call operator\")"), "{t}");
+    assert_eq!(t.matches("print(\"OB_06 call operator\")").count(), 1, "{t}");
+}
+
+/// An operator metamethod set later (`__concat`: the log has no statement
+/// that runs it) is not moved into the metatable (its run would move into a
+/// body nothing calls on replay: OB_05 was lost that way).
+#[test]
+fn an_operator_metamethod_set_later_is_not_moved_into_the_metatable() {
+    let mut b = B::new("mtcat.lua");
+    let catf = func(21, Some("x"), 3, &[]);
+    let t = Value::Table { vid: 10, array: vec![], hash: vec![], more: 0, depth_cut: false, mt: None };
+    let mt0 = Value::Table { vid: 11, array: vec![], hash: vec![], more: 0, depth_cut: false, mt: None };
+    let mt1 = Value::Table { vid: 11, array: vec![], hash: vec![(s("__concat"), catf)], more: 0, depth_cut: false, mt: None };
+    let t1 = Value::Table { vid: 10, array: vec![], hash: vec![], more: 0, depth_cut: false, mt: Some(Box::new(mt1)) };
+    b.ev(1, 2, call(builtin("setmetatable"), None, vec![t.clone(), mt0], Some(vec![t.clone()])));
+    b.ev(1, 4, call(builtin("type"), None, vec![t1], Some(vec![s("table")])));
+    let e = b.ev(1, 3, call(builtin("print"), None, vec![s("OB_05 concat operator")], None));
+    e.caller.closure = Some(21);
+    e.caller.within = Some(21);
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("setmetatable({}, {})"), "{t}");
+    assert!(!t.contains("__concat"), "{t}");
+}
