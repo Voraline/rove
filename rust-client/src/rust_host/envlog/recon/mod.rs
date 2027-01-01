@@ -842,7 +842,8 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
     };
     while algs.len() < MAX_ALGS && !over() {
         let Some((cl, frames)) = queue.pop_front().or_else(|| spare.pop_front()) else { break };
-        if frames.is_empty() || !done.insert((cl, frames[0])) {
+        // (a normal trace: once per closure, as before envdeep)
+        if frames.is_empty() || !done.insert((cl, if deep_rebuild() { frames[0] } else { u32::MAX })) {
             continue;
         }
         // Memo: its function was too large to write out at a size this one nearly has (a
