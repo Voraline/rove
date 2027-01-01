@@ -314,11 +314,24 @@ pub fn player_join_info(
     ] {
         insert_or_replace(&mut result, key, value);
     }
-    for key in ["RawJoinData", "ClientJoinData", "GameJoinContext"] {
+    // RawJoinData is empty unless a teleport saved one. The other two are
+    // never in gamejoin's joinScript: the 0.751 client builds them itself
+    // (sub_104CDE888). ClientJoinData is a JSON object of the launch's
+    // LaunchData and, with FFlagReferredByPlayerId (on), ReferredByPlayerId;
+    // GameJoinContext is a JSON object of the joinScript's EventId (absent
+    // on a plain join) plus the launch's gameJoinContext keys. A direct
+    // launch has neither, so it sends {"LaunchData":"","ReferredByPlayerId":0}
+    // and {} (not empty strings, which the server cannot parse).
+    let defaults = [
+        ("RawJoinData", String::new()),
+        ("ClientJoinData", r#"{"LaunchData":"","ReferredByPlayerId":0}"#.to_owned()),
+        ("GameJoinContext", "{}".to_owned()),
+    ];
+    for (key, default) in defaults {
         let value = source
             .get(key)
             .cloned()
-            .unwrap_or_else(|| Value::String(String::new()));
+            .unwrap_or(Value::String(default));
         insert_or_replace(&mut result, key, value);
     }
     if let Some((_, age)) = result.iter_mut().find(|(key, _)| key == "AgeChecked") {
