@@ -828,9 +828,15 @@ pub fn repeat_stmt(mut inner: Stmt, n: u64, line: i32, _first_seq: u64, of: &Eve
             EventKind::Call { args, .. } => args.iter().all(is_literal),
             _ => false,
         };
-    if literal_call && inner.simple && inner.bodies.is_empty() {
+    // A yield counted past its site's budget is made that many times on
+    // replay (the last values each time): whoever resumes the thread resumes
+    // it once per logged yield, and a generator shown yielding once would be
+    // dead on the second resume ("cannot resume dead coroutine").
+    let count_matters = matches!(of, EventKind::Yield { .. }) && !inner.code.contains('\n') && !inner.code.starts_with("local ");
+    if (literal_call && inner.simple || count_matters) && inner.bodies.is_empty() {
         inner.code = format!("for _ = 1, {n} do {} end", inner.code);
-        inner.comment = if inner.comment.is_empty() { format!("x{n}{at}") } else { format!("x{n}, {}", inner.comment) };
+        let x = if literal_call { format!("x{n}") } else { format!("x{n}, values varied: the last shown each time") };
+        inner.comment = if inner.comment.is_empty() { format!("{x}{at}") } else { format!("{x}, {}", inner.comment) };
     } else {
         let what = match of {
             EventKind::NewIndex { .. } => "last value shown",

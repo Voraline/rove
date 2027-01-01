@@ -681,7 +681,12 @@ const QUIET_FNS: &[&str] = &["type", "typeof", "tostring", "tonumber", "select",
     "tick", "time", "elapsedTime", "os.clock", "os.time", "os.date", "os.difftime"];
 /// Libraries whose functions get dotted names in the name map.
 const NAMED_LIBS: &[&str] = &["crypt", "base64", "Drawing", "debug", "http", "fs", "filesystem", "cache", "WebSocket", "websocket", "task",
-    "coroutine", "os", "syn", "fluxus", "lz4", "zstd", "Instance", "game"];
+    "coroutine", "os", "syn", "fluxus", "lz4", "zstd", "Instance", "game",
+    // Datatype libraries that are not quiet: named, so a constructor an
+    // obfuscator reads off the table (`Path2DControlPoint.new`) is written
+    // by its path, not as an unnamed C function `new`.
+    "Path2DControlPoint", "PathWaypoint", "CatalogSearchParams", "Content", "SharedTable", "FloatCurveKey", "RotationCurveKey",
+    "CellId", "DockWidgetPluginGuiInfo", "SecurityCapabilities"];
 /// Internal names hidden from the log (§6.5).
 pub(crate) fn hidden_name(name: &str) -> bool {
     name.starts_with("__rove_") || name.starts_with("__mlua_") || matches!(name, "__network_start" | "__network_abandon" | "__socket_read" | "__network_refused" | "__game_http_get" | "__game_http_post")

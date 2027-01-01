@@ -1104,14 +1104,36 @@ impl<'a> Renderer<'a> {
                 // (`LocalPlayer.Kick`), so the log replays.
                 if let Some((_, target, key)) = self.an.c_member_of.get(vid).filter(|(at, _, _)| *at < seq).cloned() {
                     let t = self.val(&target, seq);
-                    return Expr::p(format!("{}{}", t.as_prefix(), member(&key)));
+                    // (An object the .lua cannot name either: the stub.)
+                    if !t.s.starts_with("(nil --[[") {
+                        return Expr::p(format!("{}{}", t.as_prefix(), member(&key)));
+                    }
                 }
-                Expr::p(format!("(nil {})", long_comment(&format!("C function {n}"))))
+                Expr::p(c_stub(n))
+            }
+            // A game function the script hooks: the stub its later calls
+            // (`Callee::GameFunc`, no value) are written with, bound here,
+            // so replaying those calls runs the hook (owner's OB test: the
+            // hook hooked one stub and the call made another; OB_31 lost).
+            Value::Func { kind: FuncKind::Game { script }, name, line, .. } if matches!(self.cur_callee.as_deref(), Some("hookfunction" | "replaceclosure" | "hookfunc")) => {
+                let key = VKey::Hash(instance::hash_str(b'g', &format!("{name:?}\u{0}{script:?}\u{0}{line}")));
+                let hint = name.as_deref().map(sanitize).filter(|s| !s.is_empty()).unwrap_or_else(|| "gameFunction".into());
+                let what = format!("game function {}{}", name.as_deref().unwrap_or("?"), script.as_deref().map(|s| format!(" from {s}:{line}")).unwrap_or_default());
+                Expr::p(self.stub_callee(key, &hint, &what, seq))
             }
             Value::Func { vid, kind, name, line, params, vararg } => {
                 let (keys, _) = self.keys_of(v);
                 let multi = self.an.func_multi.contains(vid);
                 let group = self.an.func_group.get(vid).copied().filter(|g| !self.rendered_groups.contains(g));
+                // A handler the engine runs, mentioned before its Connect
+                // is rendered (in a table of a body rendered earlier, an
+                // obfuscator VM's register table): no binding here, so its
+                // body and name go to the Connect (owner's OB test: the
+                // Heartbeat handler's body was a local inside the click
+                // handler and the Connect got an empty stub; OB_17 lost).
+                if multi && group.is_some_and(|g| self.an.connect_owned.contains(&g) && !self.owned.contains(&g)) {
+                    return Expr::v(self.func_stub(kind, name, *line, params, *vararg));
+                }
                 if multi {
                     let hint = name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "handler".into());
                     let d = self.def_or_ref(&keys, true, &hint, true);
@@ -1183,7 +1205,16 @@ impl<'a> Renderer<'a> {
                 };
                 self.named_or(&k, what)
             }
-            Value::Userdata { vid, ty } => self.named_or(&[VKey::Vid(*vid)], format!("{ty} userdata #{vid}")),
+            Value::Userdata { vid, ty } => {
+                let e = self.named_or(&[VKey::Vid(*vid)], format!("{ty} userdata #{vid}"));
+                // A Random the log did not see made (Random.new is a quiet
+                // builtin): a new one replays its method calls (the numbers
+                // differ; the logged ones are in the comments).
+                if ty == "Random" && e.s.starts_with("(nil --[[") {
+                    return Expr::p(format!("Random.new() {}", long_comment(&format!("Random userdata #{vid}"))));
+                }
+                e
+            }
             // A table already shown in this value: a cycle when it holds
             // itself, else the same table again (its name, once bound).
             Value::Ref { vid } => {
@@ -1577,7 +1608,7 @@ impl<'a> Renderer<'a> {
                 if script_name_ok(name) && self.known_global(name) {
                     (name.clone(), false)
                 } else if global_path(name) && !name.contains('.') {
-                    (format!("(nil {})", long_comment(&format!("C function {name}"))), false)
+                    (c_stub(name), false)
                 } else {
                     (format!("getfenv()[{}]", lua_string(name)), false)
                 }
@@ -1684,8 +1715,14 @@ impl<'a> Renderer<'a> {
             Callee::Builtin { name } if name == "xpcall" => 2,
             _ => return None,
         };
-        let Some(Value::Func { kind: FuncKind::C | FuncKind::Builtin, name: Some(m), .. }) = args.first() else { return None };
+        let Some(Value::Func { vid, kind: FuncKind::C | FuncKind::Builtin, name: Some(m), .. }) = args.first() else { return None };
         if !is_ident(m) || self.known_global(m) || !method_receiver(args.get(recv_at), m) {
+            return None;
+        }
+        // Read off an object the log saw: that object's member, whatever it
+        // is handed with (an anti-tamper probe pcalls folder.IsAncestorOf
+        // with a Vector3; `vector.IsAncestorOf` is no function on replay).
+        if self.an.c_member_of.get(vid).is_some_and(|(at, _, _)| *at < seq) {
             return None;
         }
         let m = m.clone();
@@ -1698,14 +1735,35 @@ impl<'a> Renderer<'a> {
         Some(parts.join(", "))
     }
 
-    fn call_text(&mut self, callee: &Callee, self_: Option<&Value>, args: &[Value], seq: u64) -> String {
+    /// A constructor the log knows only by its bare name (`new`, read off
+    /// the library table where the log does not see): named by the type it
+    /// made (`new(udim2) -> Path2DControlPoint` is `Path2DControlPoint.new`).
+    fn constructor_by_result(&self, callee: &Callee, ret: Option<&[Value]>) -> Option<String> {
+        let Callee::Builtin { name } = callee else { return None };
+        if name.contains('.') || !is_ident(name) || self.known_global(name) || name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        let ty = match ret?.first()? {
+            Value::Dt { ty, .. } | Value::Userdata { ty, .. } => ty,
+            _ => return None,
+        };
+        let datatype_lib = ty.starts_with(|c: char| c.is_ascii_uppercase())
+            && super::names::STD_GLOBALS.contains(&ty.as_str())
+            && !matches!(ty.as_str(), "Instance" | "Enum" | "Drawing" | "UserSettings" | "Version" | "ElapsedTime" | "Workspace" | "WebSocket" | "R");
+        datatype_lib.then(|| format!("{ty}.{name}"))
+    }
+
+    fn call_text(&mut self, callee: &Callee, self_: Option<&Value>, args: &[Value], ret: Option<&[Value]>, seq: u64) -> String {
         if let Some(m) = self.method_by_value(callee, args) {
             let m = m.to_owned();
             let recv = self.val(&args[0], seq);
             let a = self.args(&args[1..], seq);
             return format!("{}:{m}({a})", recv.as_prefix());
         }
-        let (c, _method) = self.callee_expr(callee, self_, seq);
+        let (c, _method) = match self.constructor_by_result(callee, ret) {
+            Some(c) => (c, false),
+            None => self.callee_expr(callee, self_, seq),
+        };
         let a = match self.args_with_methods(callee, args, seq) {
             Some(a) => a,
             None => self.args(args, seq),
@@ -1908,7 +1966,7 @@ impl<'a> Renderer<'a> {
                         self.arg_override = Some((pos, format!("{}{}", t.as_prefix(), member(key))));
                     }
                 }
-                let mut call = self.call_text(callee, self_.as_ref(), args, seq);
+                let mut call = self.call_text(callee, self_.as_ref(), args, ret.as_deref(), seq);
                 self.arg_override = None;
                 let load = idx.and_then(|i| self.an.partner.get(&i)).map(|&j| &self.log.events[j]);
                 let mut extra: Vec<String> = Vec::new();
@@ -2521,6 +2579,23 @@ impl<'a> Renderer<'a> {
             self.emit(p);
         }
         let defs = std::mem::take(&mut self.stmt_defs);
+        // Made by the call of a chunk the .lua has whole just above: that
+        // call makes it again on replay, so it is listed as a comment (a
+        // statement that binds a name or carries a body stays).
+        if let (Mode::Print, Some(st)) = (self.mode, st.as_mut()) {
+            if idx.is_some_and(|i| self.an.chunk_made.contains(&i))
+                && st.bodies.is_empty()
+                && !st.code.is_empty()
+                && !st.code.starts_with("local ")
+                && !st.code.starts_with("R.")
+                && !st.code.contains('\n')
+            {
+                let code = std::mem::take(&mut st.code);
+                let what = "made by the chunk call above, which runs it on replay";
+                st.comment = if st.comment.is_empty() { format!("{code} -- {what}") } else { format!("{code} -- {}; {what}", st.comment.trim_start_matches("-- ")) };
+                st.simple = false;
+            }
+        }
         if let Some(st) = st {
             // A use recorded while this statement's bodies are written is a
             // use inside them.
@@ -2822,11 +2897,14 @@ impl<'a> Renderer<'a> {
             }
         }
         // Only a function the logged statements call (a metamethod, a
-        // pcall'd or wrapped function) gets a run counter: a hook or a
-        // handler also runs for calls and events the log never saw, so
-        // counting its calls on replay picks the wrong run.
+        // pcall'd or wrapped function, a handler every run of which a
+        // logged statement fired: `be:Fire(x)`, or the env logger's own
+        // simulated input, which the replay's sandbox fires again the same
+        // way) gets a run counter: a hook or an engine-fired handler also
+        // runs for calls and events the log never saw, so counting its calls
+        // on replay picks the wrong run.
         let is_hook = matches!(&group.func, Some(Value::Func { vid, .. }) if self.an.hook_ran.contains_key(vid));
-        let guardable = !is_hook && tids.iter().all(|t| *t >= super::analyze::SYNTH_TID);
+        let guardable = !is_hook && tids.iter().all(|t| *t >= super::analyze::SYNTH_TID || self.an.script_fired.contains(t) || self.an.simulated.contains_key(t));
         if texts.len() == 1 && segs.len() == 1 {
             let c = texts.pop().unwrap_or_default();
             self.put_captured(&c, 0, false);
@@ -2950,6 +3028,16 @@ impl<'a> Renderer<'a> {
 
     /// The whole head: top-level items, then any group nobody rendered.
     pub fn render_head(&mut self) {
+        // The env logger simulated input: the keys it pressed, read up
+        // front, so the replay's sandbox (which learns the keys to press
+        // from what the script reads) presses the same ones; where the log
+        // read them is often only a comment on replay (owner's OB test: no P
+        // pressed, OB_25 lost).
+        if !self.an.input_keys.is_empty() {
+            let seq = self.log.events.first().map_or(0, |e| e.seq);
+            let list = self.an.input_keys.iter().map(|p| p.split('.').enumerate().map(|(i, s)| if i == 0 { s.to_string() } else { member(s) }).collect::<String>()).collect::<Vec<_>>().join(", ");
+            self.emit(Stmt { seq, code: format!("local _ = {{{list}}}"), comment: "the input the env logger simulated reads these keys; replaying reads them up front, so the sandbox's simulated input presses the same keys".into(), simple: false, bodies: vec![] });
+        }
         let top = self.an.top.clone();
         for item in top {
             match item {
@@ -3319,6 +3407,14 @@ pub fn summarize(v: &Value, max: usize) -> String {
 /// plain identifier), safe to write as an expression.
 fn ty_is_signal(v: &Value) -> bool {
     matches!(v, Value::Userdata { ty, .. } if ty == "RBXScriptSignal") || matches!(v, Value::Signal { .. })
+}
+
+/// A C function the log cannot name (read where the log does not see, as
+/// an obfuscator's VM reads `Path2DControlPoint.new`): a stub function that
+/// takes any arguments and returns nothing, so the replay calls it (and
+/// probes it with debug.info / iscclosure) instead of dying on `nil`.
+pub fn c_stub(name: &str) -> String {
+    format!("(function(...) end {})", long_comment(&format!("C function {name}, not named in the log")))
 }
 
 pub fn global_path(n: &str) -> bool {

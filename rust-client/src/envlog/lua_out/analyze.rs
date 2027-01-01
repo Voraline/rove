@@ -40,6 +40,13 @@ pub struct Analysis {
     pub owner: HashMap<usize, Vec<usize>>,
     /// Func vid -> the group whose body is that function's runs.
     pub func_group: HashMap<Vid, usize>,
+    /// The input enum items (Enum.KeyCode.X, Enum.UserInputType.X) the log
+    /// holds, in first-seen order, when the env logger simulated input: the
+    /// keys its simulated input learned to press (see `input_keys`).
+    pub input_keys: Vec<String>,
+    /// Groups whose body opens at a Connect (the engine runs them: their
+    /// body must be the function that Connect hands over).
+    pub connect_owned: HashSet<usize>,
     /// Events not rendered on their own.
     pub absorbed: HashSet<usize>,
     /// Spawn / Connect event -> the Call it absorbed; Call -> the Load it absorbed.
@@ -76,6 +83,11 @@ pub struct Analysis {
     /// the hook), Some(false) when the hooked function was never called after,
     /// None when the log cannot tell (an __index hook).
     pub hook_ran: HashMap<Vid, Option<bool>>,
+    /// Handler runs (callback threads) a logged statement of the script
+    /// caused (a Fire, a property write, a fire* call: the thread's `at` is
+    /// in script code), never the engine or the logger's simulation: a
+    /// replay makes the same calls, so a run counter picks the right run.
+    pub script_fired: HashSet<u32>,
     /// Synthetic run (tid) -> the values its function was called with
     /// (self, key for an __index; the arguments after the function for a
     /// pcall): in its body they are written as its parameters.
@@ -108,6 +120,10 @@ pub struct Analysis {
     pub plumbing: HashSet<usize>,
     /// Functions loadstring / load returned (a loaded chunk's own function).
     pub chunk_roots: HashSet<Vid>,
+    /// Events a call of a loaded chunk made whose source the .lua has as
+    /// the string itself (`loadstring("print(1)")`): replaying that call runs
+    /// them, so they are listed as comments, not made a second time (E2 #8).
+    pub chunk_made: HashSet<usize>,
     pub plumbing_counts: Vec<(&'static str, u64)>,
     /// Func vid -> the seq of the last event that holds it.
     pub func_last_use: HashMap<Vid, u64>,
@@ -183,6 +199,52 @@ pub fn event_values<'a>(k: &'a EventKind, out: &mut Vec<&'a Value>) {
         EventKind::Repeat { of, .. } => event_values(of, out),
         EventKind::Load { .. } | EventKind::Error { .. } | EventKind::ThreadEnd { .. } | EventKind::HookRun { .. } => {}
     }
+}
+
+/// Whether a call event hands over function `f` (an argument, or in a
+/// table argument).
+fn offers(k: &EventKind, f: Vid) -> bool {
+    let EventKind::Call { args, .. } = k else { return false };
+    let mut fs: Vec<&Value> = Vec::new();
+    for v in args {
+        match v {
+            Value::Func { .. } => fs.push(v),
+            t @ Value::Table { .. } => nested_func_values(t, 0, &mut fs),
+            _ => {}
+        }
+    }
+    fs.iter().any(|v| func_vid(v) == Some(f))
+}
+
+/// The input enum items the log holds (what the env logger's simulated
+/// input presses: `note_input_enums` in the flush), first-seen order, at
+/// most 32.
+fn input_keys(log: &EnvLog) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |p: &str, out: &mut Vec<String>| {
+        let ok = p.strip_prefix("Enum.KeyCode.").or_else(|| p.strip_prefix("Enum.UserInputType.")).is_some_and(|n| !n.is_empty() && !n.contains('.') && super::literal::is_ident(n));
+        if ok && out.len() < 32 && !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    };
+    let mut vals = Vec::new();
+    for e in &log.events {
+        if let EventKind::ImportRead { path, .. } = &e.kind {
+            if path.len() == 3 && path[0] == "Enum" {
+                add(&path.join("."), &mut out);
+            }
+        }
+        vals.clear();
+        event_values(&e.kind, &mut vals);
+        for v in vals.iter() {
+            walk_value(v, &mut |x| {
+                if let Value::Enum { path } = x {
+                    add(path, &mut out);
+                }
+            });
+        }
+    }
+    out
 }
 
 fn walk_value<'a>(v: &'a Value, f: &mut impl FnMut(&'a Value)) {
@@ -293,6 +355,79 @@ fn line_of(e: &Event) -> i32 {
 /// its caller's thread), never a real thread.
 pub const SYNTH_TID: u32 = 0x4000_0000;
 
+/// A metatable the script filled in after `setmetatable(t, mt)` (the log
+/// shows `mt` empty at the call, and later, in another value's snapshot,
+/// with `__call` / `__index` / `__newindex` set): those seen later are put
+/// into the call's `mt`, so the .lua's `setmetatable({}, {...})` has them and
+/// `t(...)`, `t.x`, `t.x = v` run them on replay (the owner's OB test: OB_06
+/// `t("print", ...)` called an empty table). Keys the call already had are
+/// kept as they were. `None` when no metatable changed (no copy of the log).
+pub fn widen_metatables(log: &EnvLog) -> Option<EnvLog> {
+    // Metatable vid -> where setmetatable got it, with the keys it had.
+    let mut at_call: HashMap<Vid, HashSet<String>> = HashMap::new();
+    for e in &log.events {
+        if let EventKind::Call { callee, args, .. } = &e.kind {
+            if canonical_name(callee) == Some("setmetatable") {
+                if let Some(Value::Table { vid, hash, .. }) = args.get(1) {
+                    let keys = hash.iter().filter_map(|(k, _)| if let Value::Str { s, .. } = k { Some(s.clone()) } else { None }).collect();
+                    at_call.entry(*vid).or_insert(keys);
+                }
+            }
+        }
+    }
+    if at_call.is_empty() {
+        return None;
+    }
+    // Metamethods (script functions) seen later in a snapshot of the same
+    // metatable, first snapshot of each key.
+    let mut later: HashMap<Vid, Vec<(Value, Value)>> = HashMap::new();
+    let mut vals = Vec::new();
+    for e in &log.events {
+        vals.clear();
+        event_values(&e.kind, &mut vals);
+        for v in vals.iter() {
+            walk_value(v, &mut |x| {
+                let Value::Table { mt: Some(m), .. } = x else { return };
+                let Value::Table { vid, hash, .. } = &**m else { return };
+                let Some(had) = at_call.get(vid) else { return };
+                for (k, f) in hash {
+                    let Value::Str { s, .. } = k else { continue };
+                    // Only those a logged statement runs on replay (a call
+                    // of the table, a read or write of a field); an operator's
+                    // (__concat, __sub, ...) run stays where it ran.
+                    if !matches!(s.as_str(), "__call" | "__index" | "__newindex") || had.contains(s) || !matches!(f, Value::Func { kind: crate::envlog::model::FuncKind::Script, .. }) {
+                        continue;
+                    }
+                    let l = later.entry(*vid).or_default();
+                    if !l.iter().any(|(k2, _)| k2 == k) {
+                        l.push((k.clone(), f.clone()));
+                    }
+                }
+            });
+        }
+    }
+    if later.is_empty() {
+        return None;
+    }
+    let mut out = log.clone();
+    let mut done: HashSet<Vid> = HashSet::new();
+    for e in out.events.iter_mut() {
+        if let EventKind::Call { callee, args, .. } = &mut e.kind {
+            if canonical_name(callee) != Some("setmetatable") {
+                continue;
+            }
+            if let Some(Value::Table { vid, hash, .. }) = args.get_mut(1) {
+                if let Some(l) = later.get(vid) {
+                    if done.insert(*vid) {
+                        hash.extend(l.iter().cloned());
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     let mut a = Analysis { root_tid: 1, ..Default::default() };
     let events = &log.events;
@@ -307,12 +442,21 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         }
         if let Some(label) = &t.simulated {
             a.simulated.insert(t.tid, label.clone());
+        } else if t.how == SpawnHow::Callback && t.at.closure.is_some() && t.at.line > 0 {
+            a.script_fired.insert(t.tid);
         }
     }
     hook_runs_seen(log, &mut a.hook_ran);
+    if !a.simulated.is_empty() {
+        a.input_keys = input_keys(log);
+    }
     for (i, e) in events.iter().enumerate() {
         a.thread_events.entry(e.tid).or_default().push(i);
-        if let EventKind::Index { target: t @ Value::Instance { .. }, key, value: Value::Func { vid, kind: crate::envlog::model::FuncKind::C, .. } } = &e.kind {
+        // A C method read off an object (an instance, signal, enum,
+        // userdata or connection: `game.ChildAdded.Connect`,
+        // `Enum.Axis.Z.IsA`), so a later use of the function replays as
+        // that member.
+        if let EventKind::Index { target: t @ (Value::Instance { .. } | Value::Signal { .. } | Value::Enum { .. } | Value::Userdata { .. } | Value::Conn { .. }), key, value: Value::Func { vid, kind: crate::envlog::model::FuncKind::C, .. } } = &e.kind {
             if super::literal::is_ident(key) {
                 a.c_member_of.entry(*vid).or_insert((e.seq, t.clone(), key.clone()));
             }
@@ -605,6 +749,7 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     // A loaded chunk's own function (what loadstring returned) is shown by
     // name and its code at the top level after the call that ran it
     // (`pcall(chunk)` as `chunk()`), never as a function literal's body.
+    a.chunk_made = chunk_made(log);
     a.chunk_roots = events
         .iter()
         .filter_map(|e| match &e.kind {
@@ -613,7 +758,19 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         })
         .collect();
     for tid in &tids {
-        let list = a.thread_events[tid].clone();
+        let list = pcall_before_its_run(events, &a.thread_events[tid]);
+        // The thread's own function (a handler, a spawned function).
+        // Not on the script's own thread: there an obfuscator's VM runs all
+        // of the script in closures of its own, and a run that ended would
+        // take in what came after it.
+        let base = if *tid == a.root_tid { None } else { log.threads.iter().find(|t| t.tid == *tid).and_then(|t| func_vid(&t.func)) };
+        // Events of code no call on this thread handed over, run while a
+        // run is open (an obfuscator's __index metamethod pcalling its
+        // helper while the handler's pcall'd closure reads `proxy.print`):
+        // held, and put into that run when the next event goes on with it;
+        // the thread's own code, a new handover of the run's function, or
+        // more than a few such events end the run as before.
+        let mut pending: Vec<usize> = Vec::new();
         // Func -> when it was last handed to a call (the order of handovers).
         let mut offered: HashMap<Vid, usize> = HashMap::new();
         // Wrapper target -> the wrapper closure that ran it; wrapper -> the
@@ -692,7 +849,22 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                 (Some(c), _) => Some(c),
                 (None, w) => w,
             };
-            if let Some(c) = home {
+            let hands_over_open = || open_moved.keys().any(|&x| offers(&e.kind, x));
+            // The body of a function a held event handed over (the
+            // metamethod's pcall'd helper): held with it.
+            let held_body = home.is_some_and(|c| !open_moved.contains_key(&c) && pending.len() < 8 && pending.iter().any(|&p| offers(&events[p].kind, c)));
+            if held_body {
+                pending.push(i);
+            } else if let Some(c) = home {
+                if !pending.is_empty() {
+                    match open_moved.get(&c) {
+                        Some(&r) => moved[r].1.append(&mut pending),
+                        None => {
+                            keep.append(&mut pending);
+                            open_moved.clear();
+                        }
+                    }
+                }
                 match open_moved.get(&c) {
                     Some(&r) => moved[r].1.push(i),
                     None => {
@@ -701,8 +873,11 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                         moved.push((c, vec![i]));
                     }
                 }
+            } else if base.is_some() && !open_moved.is_empty() && pending.len() < 8 && e.caller.closure.is_some() && e.caller.closure != base && !matches!(e.kind, EventKind::ThreadEnd { .. }) && !hands_over_open() {
+                pending.push(i);
             } else {
                 // Back on the thread's own code: the runs so far are over.
+                keep.append(&mut pending);
                 open_moved.clear();
                 keep.push(i);
             }
@@ -735,6 +910,7 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                 }
             }
         }
+        keep.append(&mut pending);
         if moved.is_empty() && hook_runs.is_empty() && !dropped {
             continue;
         }
@@ -844,6 +1020,18 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
             if events[i].caller.line != events[j].caller.line || a.absorbed.contains(&i) {
                 continue;
             }
+            // A plain value (a number, a string) read through an __index
+            // whose body is not in the log (no logged calls, so no run
+            // returns it) is written as itself, the read kept as its own
+            // statement: `print(proxy["]]"])` replayed nil (qa18).
+            let tv = match &events[i].kind {
+                EventKind::Index { target: Value::Table { vid, .. } | Value::Ref { vid }, .. } => *vid,
+                _ => 0,
+            };
+            let body_returns = mm_by_table.get(&tv).is_some_and(|l| l.iter().any(|(n, f)| n == "__index" && synthetic.values().any(|v| v == f)));
+            if !body_returns && matches!(value, Value::Nil | Value::Bool { .. } | Value::Num { .. } | Value::Str { cut: false, taint: None, redacted: None, .. }) {
+                continue;
+            }
             if let Some(p) = args.iter().position(|x| x == value) {
                 a.absorbed.insert(i);
                 a.read_arg.insert(j, (i, p));
@@ -939,12 +1127,16 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         if a.func_group.is_empty() {
             break;
         }
-        let (func_group, groups, owner) = (&a.func_group, &a.groups, &mut a.owner);
+        let (func_group, groups, owner, connect_owned) = (&a.func_group, &a.groups, &mut a.owner, &mut a.connect_owned);
+        let is_connect = matches!(e.kind, EventKind::Connect { .. });
         handler_slots(&e.kind, &mut |v| {
             if let Some(&g) = func_group.get(&v) {
                 // A thread's body cannot open inside itself.
                 if !groups[g].tids.contains(&e.tid) && owned_func_groups.insert(g) {
                     owner.entry(i).or_default().push(g);
+                    if is_connect {
+                        connect_owned.insert(g);
+                    }
                 }
             }
         });
@@ -1067,24 +1259,50 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
             _ => 0u8.hash(h),
         }
     }
-    for (tid, fine) in multi_run {
-        let Some(list) = a.thread_events.get(&tid) else { continue };
-        let params: &[Value] = a.run_args.get(&tid).map_or(&[], |v| v.as_slice());
-        let mut h = super::blocks::FxHasher::default();
+    // The bodies a run's events open (a pcall'd function's runs) are part of
+    // what the run did: two runs whose own calls match but whose pcall'd
+    // closure printed different things are not "the same calls" (owner's OB
+    // test: the second InputBegan run, KeyCode.P, was folded into the first
+    // and OB_25 went to the end of the file as an orphan).
+    fn hash_run(a: &Analysis, events: &[Event], list: &[usize], params: &[Value], fine: bool, h: &mut super::blocks::FxHasher, depth: u32, n: &mut u32) {
         for &i in list {
+            if *n == 0 {
+                return;
+            }
+            *n -= 1;
             let e = &events[i];
-            e.kind.tag().hash(&mut h);
-            e.caller.line.hash(&mut h);
+            e.kind.tag().hash(h);
+            e.caller.line.hash(h);
             if let EventKind::Call { callee, args, .. } = &e.kind {
-                callee_name(callee).hash(&mut h);
+                callee_name(callee).hash(h);
                 if fine {
                     let mut budget = 64;
                     for x in args {
-                        arg_hash(x, params, &mut h, &mut budget);
+                        arg_hash(x, params, h, &mut budget);
+                    }
+                }
+            }
+            if depth < 4 {
+                if let Some(gs) = a.owner.get(&i) {
+                    for &g in gs {
+                        0xB7u8.hash(h);
+                        for t in &a.groups[g].tids {
+                            if let Some(l) = a.thread_events.get(t) {
+                                let ps: &[Value] = a.run_args.get(t).map_or(&[], |v| v.as_slice());
+                                hash_run(a, events, l, ps, fine, h, depth + 1, n);
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+    for (tid, fine) in multi_run {
+        let Some(list) = a.thread_events.get(&tid) else { continue };
+        let params: &[Value] = a.run_args.get(&tid).map_or(&[], |v| v.as_slice());
+        let mut h = super::blocks::FxHasher::default();
+        let mut n = 4096u32;
+        hash_run(&a, events, list, params, fine, &mut h, 0, &mut n);
         a.sig.insert(tid, h.finish());
     }
     a
@@ -1582,4 +1800,108 @@ fn hook_runs_seen(log: &EnvLog, out: &mut HashMap<Vid, Option<bool>>) {
         };
         out.entry(vid).or_insert(ran);
     }
+}
+
+/// The events made by calls of chunks whose source the .lua writes as the
+/// string itself (a whole, plain loadstring argument): the run of events on
+/// the call's thread right after `chunk(...)` (or `pcall(chunk, ...)`) that
+/// are in that chunk or in a chunk it loaded.
+fn chunk_made(log: &EnvLog) -> HashSet<usize> {
+    use crate::envlog::model::FuncKind;
+    let events = &log.events;
+    let mut out = HashSet::new();
+    // chunk -> the chunk that loaded it; real: chunks the .lua writes whole.
+    let mut loaded_in: HashMap<u32, u32> = HashMap::new();
+    let mut real: HashSet<u32> = HashSet::new();
+    let mut root_of: HashMap<Vid, u32> = HashMap::new();
+    let mut last_on: HashMap<u32, usize> = HashMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if let EventKind::Load { chunk, ok: true, .. } = &e.kind {
+            loaded_in.insert(*chunk, e.caller.chunk);
+            if let Some(EventKind::Call { callee, args, ret, .. }) = last_on.get(&e.tid).map(|&j| &events[j].kind) {
+                if canonical_name(callee).is_some_and(|n| matches!(n, "loadstring" | "load")) {
+                    if matches!(args.first(), Some(Value::Str { cut: false, redacted: None, taint: None, .. })) {
+                        real.insert(*chunk);
+                    }
+                    if let Some(Value::Func { vid, kind: FuncKind::LoadedChunk { .. }, .. }) = ret.as_deref().and_then(|r| r.first()) {
+                        root_of.insert(*vid, *chunk);
+                    }
+                }
+            }
+        }
+        last_on.insert(e.tid, i);
+    }
+    if real.is_empty() {
+        return out;
+    }
+    // Whether chunk `c` is `n` or was loaded (at any depth) inside it.
+    let in_family = |mut c: u32, n: u32| -> bool {
+        for _ in 0..64 {
+            if c == n {
+                return true;
+            }
+            match loaded_in.get(&c) {
+                Some(&p) if p != c => c = p,
+                _ => return false,
+            }
+        }
+        false
+    };
+    // Per thread: the open chunk call (chunk id, the caller's chunk).
+    let mut open: HashMap<u32, (u32, u32)> = HashMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if let Some(&(n, from)) = open.get(&e.tid) {
+            if e.caller.chunk != from && in_family(e.caller.chunk, n) {
+                out.insert(i);
+                continue;
+            }
+            open.remove(&e.tid);
+        }
+        if let EventKind::Call { callee, args, .. } = &e.kind {
+            let root = match callee {
+                Callee::ScriptFunc { vid, .. } | Callee::Unknown { vid } => Some(*vid),
+                _ if canonical_name(callee).is_some_and(|n| matches!(n, "pcall" | "ypcall" | "xpcall")) => args.first().and_then(func_vid),
+                _ => None,
+            };
+            if let Some(n) = root.and_then(|v| root_of.get(&v)).filter(|n| real.contains(n)) {
+                if *n != e.caller.chunk {
+                    open.insert(e.tid, (*n, e.caller.chunk));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A pcall'd function that yields: the worker logs the pcall when it first
+/// yields, after what its function did up to there (E2 #16). The pcall is
+/// put back before that stretch (the events right before it that ran inside
+/// its function, `within`), so the stretch is the pcall's run, not
+/// statements outside it. A stretch that follows an earlier pcall of the
+/// same function is that pcall's run and stays.
+fn pcall_before_its_run(events: &[Event], list: &[usize]) -> Vec<usize> {
+    let pcalled = |i: usize| -> Option<Vid> {
+        match &events[i].kind {
+            EventKind::Call { callee, args, .. } if canonical_name(callee).is_some_and(|n| matches!(n, "pcall" | "ypcall" | "xpcall")) => args.first().and_then(func_vid),
+            _ => None,
+        }
+    };
+    let mut out: Vec<usize> = list.to_vec();
+    let mut p = 0;
+    while p < out.len() {
+        if let Some(w) = pcalled(out[p]) {
+            let inside = |i: usize| events[i].caller.within == Some(w) || events[i].caller.closure == Some(w);
+            let mut s = p;
+            while s > 0 && inside(out[s - 1]) && pcalled(out[s - 1]) != Some(w) {
+                s -= 1;
+            }
+            let owned_by_earlier = s > 0 && pcalled(out[s - 1]) == Some(w);
+            if s < p && !owned_by_earlier && !inside(out[p]) {
+                let e = out.remove(p);
+                out.insert(s, e);
+            }
+        }
+        p += 1;
+    }
+    out
 }
