@@ -1630,6 +1630,18 @@ static inline bool envlog_op_fast(RoveEnvlog* E, lua_State* L, RoveThread* t, co
         rec_namecall(E, L, t, pc, cl_proto(L), base, false);
         return true;
     }
+    case LOP_FASTCALL:
+    case LOP_FASTCALL1:
+    case LOP_FASTCALL2:
+    case LOP_FASTCALL2K:
+    case LOP_FASTCALL3:
+        // A builtin that is no event (everything but rawset/rawget/...):
+        // only the data trace looks at it (no record, so no E->cur).
+        if (t->redo || t->skip_pc || interesting_builtin(LUAU_INSN_A(insn)))
+            return false;
+        if (E->tap)
+            tap_fastcall(E, L, t, pc, cl_proto(L), base);
+        return true;
     case LOP_CALL:
     {
         if (t->redo || t->skip_pc)
