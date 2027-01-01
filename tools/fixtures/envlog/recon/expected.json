@@ -55,7 +55,10 @@
         ],
         "pmedium_alg": [],
         "pmedium_structure": [],
-        "pmedium_also": []
+        "pmedium_also": [],
+        "log_absent": [
+            "is inferred from the trip count"
+        ]
     },
     "r02-rc4": {
         "variants": [

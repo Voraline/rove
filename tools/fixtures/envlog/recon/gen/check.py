@@ -47,6 +47,8 @@ for name, e in exp.items():
                 if sub not in text: probs.append("%s missing %r" % (k, sub))
         for sub in e.get(v + "_absent", e.get("absent", [])):
             if sub in text: probs.append("must not say %r" % sub)
+        for sub in e.get(v + "_log_absent", e.get("log_absent", [])):
+            if sub in r or sub in log: probs.append("log must not say %r" % sub)
         for sub in e.get(v + "_also", e.get("also", [])):
             if sub not in log: probs.append("log missing %r" % sub)
         if e.get(v + "_inverse", e.get("inverse")) and "recovers the inputs" not in r: probs.append("no checked inverse")

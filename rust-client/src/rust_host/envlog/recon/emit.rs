@@ -871,7 +871,7 @@ impl<'a> Em<'a> {
             let var = if used { self.nm.fresh(hint.as_deref().unwrap_or("i")) } else { "_".to_string() };
             self.lidx.insert(l, (var.clone(), a, b));
             let last = a + b * (li.c as f64 - 1.0);
-            let bound = self.trip_bound(a, b, li.c, li.s0);
+            let bound = self.trip_bound(l, a, b, li.c, li.s0);
             // A bound from the data with values recorded one per iteration (a K table): a longer
             // input reads past the table, a shorter one is not what was checked.
             if let Some(e) = &bound {
@@ -1002,7 +1002,7 @@ impl<'a> Em<'a> {
 
     /// The loop's end as the length of a string the function has (`#data`),
     /// when that length bounds the recorded trip count exactly.
-    fn trip_bound(&mut self, a: f64, b: f64, c: u32, s0: u32) -> Option<String> {
+    fn trip_bound(&mut self, l: u32, a: f64, b: f64, c: u32, s0: u32) -> Option<String> {
         if b <= 0.0 {
             return None;
         }
@@ -1015,6 +1015,11 @@ impl<'a> Em<'a> {
             Some(Ok(None)) => return None,
             Some(Ok(Some(t))) => return Some(t),
             _ => {}
+        }
+        // No VM loop (an interpreter runs the script's loop): the check that kept it going,
+        // the index against a value from before the loop (`a <= n`), is the end.
+        if let Some(e) = self.guard_bound(l, a, b) {
+            return Some(e);
         }
         let mut cands: Vec<(String, f64)> = Vec::new();
         for (i, v) in self.lf.params.iter().enumerate() {
@@ -1072,6 +1077,51 @@ fn unrolled_loops(g: &Graph, lf: &Lifted, rl: &Rolled) -> Vec<String> {
 }
 
 impl Em<'_> {
+    /// A loop's end from its own check: a guard of the body (or its exit) comparing the index with
+    /// an operand from outside the loop. None when there is none, or it is a constant.
+    fn guard_bound(&mut self, l: u32, a: f64, b: f64) -> Option<String> {
+        if b != 1.0 {
+            return None;
+        }
+        let li = self.rl.loops[l as usize].clone();
+        let var = self.lidx.get(&l)?.0.clone();
+        if var == "_" {
+            return None;
+        }
+        let is_idx = |g: &Gx| matches!(g, Gx::Lin { c0, terms } if *c0 == a && terms.len() == 1 && terms[0].0 == l && terms[0].1 == 1.0);
+        let outside = |g: &Gx| match g {
+            Gx::Ref(t, _) => *t < li.s0,
+            Gx::Atom(Ex::Param(_)) => true,
+            _ => false,
+        };
+        for t in (li.s0..li.s0 + li.p).chain(li.exit) {
+            let st = &self.lf.stmts[t as usize];
+            let ops = &self.rl.gen[t as usize];
+            if st.k != SK::Guard || st.aux == 2 || ops.len() != 2 || !(is_idx(&ops[0]) && outside(&ops[1]) || is_idx(&ops[1]) && outside(&ops[0])) {
+                continue;
+            }
+            // the way that kept the loop going: a body check's recorded way, an exit's other one
+            let going = if Some(t) == li.exit { st.aux != 1 } else { st.aux == 1 };
+            let cond = self.guard_cond(t, going);
+            let end = if let Some(x) = cond.strip_prefix(&format!("{var} <= ")) {
+                x.to_string()
+            } else if let Some(x) = cond.strip_prefix(&format!("{var} < ")) {
+                format!("{x} - 1")
+            } else if let Some(x) = cond.strip_suffix(&format!(" >= {var}")) {
+                x.to_string()
+            } else if let Some(x) = cond.strip_suffix(&format!(" > {var}")) {
+                format!("{x} - 1")
+            } else {
+                continue;
+            };
+            if end.contains(" or ") || end.contains(" and ") {
+                continue;
+            }
+            return Some(end);
+        }
+        None
+    }
+
     /// The limit of the innermost numeric for loop of the VM around statement
     /// `s0` that ran `c` times: Ok(None) a constant, Ok(Some("#p")) the length
     /// of parameter p, Err: something else (the caller guesses as before).
