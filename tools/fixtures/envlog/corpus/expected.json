@@ -2096,6 +2096,26 @@
     "^-- algorithm: (?!unknown)"
    ]
   },
+  "s121-g2-hook-script-fn": {
+   "flags": [
+    "hook"
+   ],
+   "output_contains": [
+    "G2S_01 hookfn 200 2"
+   ],
+   "lua_contains": [
+    "script function target"
+   ],
+   "lua_not_contains": [
+    "game function"
+   ],
+   "kind": "surface",
+   "group": "hooks",
+   "notes": "E2 #6: hookfunction on the script's own function: the hooked function stays the script's function (its stub says script function target), never 'game function'.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
   "s13-crypt-encoding": {
    "flags": [],
    "flags_exact": true,

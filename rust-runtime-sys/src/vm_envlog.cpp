@@ -1810,8 +1810,11 @@ extern "C" int rove_envlog_mark(lua_State* L, int idx, uint32_t chunk, int root)
 
 extern "C" int rove_envlog_fn_marked(lua_State* L, int idx)
 {
+    // A script function hookfunction changed (its prototype is a forwarding
+    // stub now, or the original hookfunction returned for one) is still the
+    // script's own: PEF_HOOK_SCRIPT says the stub stands for one.
     const TValue* o = luaA_toobject(L, idx);
-    return o && ttisfunction(o) && !clvalue(o)->isC && (clvalue(o)->l.p->execflags & PEF_ROVE_ENVLOG) != 0;
+    return o && ttisfunction(o) && !clvalue(o)->isC && (clvalue(o)->l.p->execflags & (PEF_ROVE_ENVLOG | PEF_HOOK_SCRIPT)) != 0;
 }
 
 // Whether the nearest Luau frame under the running C function is the

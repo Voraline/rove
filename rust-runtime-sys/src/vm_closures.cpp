@@ -264,7 +264,10 @@ Proto* forwarding_prototype(lua_State* L, int replacement, Proto* original) {
     p->numparams = 0;
     p->is_vararg = 1;
     p->maxstacksize = 2;
-    p->execflags = uint8_t(PEF_HOOK_FORWARD | (orig_vararg ? PEF_HOOK_VARARG : 0));
+    // PEF_HOOK_SCRIPT: the env logger still names a hooked script function
+    // the script's own (its prototype is this stub now). Only it reads the bit.
+    const bool script = (original->execflags & (PEF_ROVE_ENVLOG | PEF_HOOK_SCRIPT)) != 0;
+    p->execflags = uint8_t(PEF_HOOK_FORWARD | (orig_vararg ? PEF_HOOK_VARARG : 0) | (script ? PEF_HOOK_SCRIPT : 0));
     p->hook_numparams = orig_numparams;
 
     constexpr int kCodeCount = 5;

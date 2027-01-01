@@ -550,6 +550,11 @@ e("s94-envmore-insights", "surface", "insights",
              r"^-- Checks it ran on its environment: \d+ \([^\n]*closure 1[^\n]*identity 2",
              r"^-- Strings it revealed \(used, not text in the source\): \d+ \(first: [^\n]*\"GetChildren\""],
   lua_not_contains=["FixturePlayer\" to", "detected"], json_contains=['"insights"', '"verdict"'])
+# envteam2 G2 (1 Jan 2027): hooks + renderer.
+e("s121-g2-hook-script-fn", "surface", "hooks",
+  "E2 #6: hookfunction on the script's own function: the hooked function stays the script's function (its stub says script function target), never 'game function'.",
+  flags=["hook"], output_contains=["G2S_01 hookfn 200 2"],
+  lua_contains=["script function target"], lua_not_contains=["game function"])
 S["r03-cookie-stealer"]["lua_contains"] = list(S["r03-cookie-stealer"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your cookie (base64) to webhook.site."]
 S["r02-webhook-logger"]["lua_contains"] = list(S["r02-webhook-logger"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your hardware id, your name"]
 
