@@ -227,7 +227,7 @@ fn memory_full_takes_the_call_back() {
     let warm = "local acc = 1\nfor i = 1, 60000 do acc = (acc * 31 + i) % 65521 end\nlocal encrypted = encrypt(13 * 8, 7 * 15)";
     let src = FEISTEL.replace("local encrypted = encrypt(13 * 8, 7 * 15)", warm);
     // SAFETY (env): the recon tests run one at a time (--test-threads=1).
-    unsafe { std::env::set_var("ROVE_RECON_BUDGET", "100000,1000000,1500000") };
+    unsafe { std::env::set_var("ROVE_RECON_BUDGET", "100000,4000000,1500000") };
     let (log, _) = run(&src, json!({}));
     unsafe { std::env::remove_var("ROVE_RECON_BUDGET") };
     let r = recon_text(&log);
@@ -235,7 +235,30 @@ fn memory_full_takes_the_call_back() {
     let a = c.recon.iter().find(|a| a.name == "encrypt").expect("encrypt rebuilt");
     assert_eq!(a.status, "verified", "{r}");
     let n = c.recon_note.as_deref().unwrap_or("");
-    assert!(n.contains("the trace's memory (7 MB) was full while they ran"), "{n}");
+    assert!(n.contains("the trace's memory (30 MB) was full while they ran"), "{n}");
+    assert!(n.contains("the script's main chunk"), "{n}");
+    assert!(!n.contains("the run's trace budget"), "{n}");
+}
+
+/// envbudget: calls too interleaved to be taken back (a main chunk and the coroutine it
+/// resumes) stop alone once their records pass a quarter of the free memory, instead of
+/// filling it and stopping the run (deep's 8M-op per-call budget held more records than its
+/// memory: LuaAuth's loader did that, and nothing after it was traced); what runs later is
+/// still traced and rebuilt.
+#[test]
+fn interleaved_calls_do_not_fill_the_trace() {
+    let warm = "local co = coroutine.wrap(function() local a = 1 while true do for i = 1, 100 do a = (a * 31 + i) % 65521 end coroutine.yield(a) end end)\nlocal acc = 1\nfor i = 1, 3000 do acc = (acc + co()) % 65521 for j = 1, 20 do acc = (acc * 7 + j) % 65521 end end\nlocal encrypted = encrypt(13 * 8, 7 * 15)";
+    let src = FEISTEL.replace("local encrypted = encrypt(13 * 8, 7 * 15)", warm);
+    // SAFETY (env): the recon tests run one at a time (--test-threads=1).
+    unsafe { std::env::set_var("ROVE_RECON_BUDGET", "10000000,1000000,8000000") };
+    let (log, _) = run(&src, json!({}));
+    unsafe { std::env::remove_var("ROVE_RECON_BUDGET") };
+    let r = recon_text(&log);
+    let c = log.crypto.as_ref().expect("crypto");
+    let n = c.recon_note.as_deref().unwrap_or("");
+    let a = c.recon.iter().find(|a| a.name == "encrypt").unwrap_or_else(|| panic!("encrypt rebuilt: {n}"));
+    assert_eq!(a.status, "verified", "{r}");
+    assert!(n.contains("a call's records took too much of the trace's memory (7 MB)"), "{n}");
     assert!(n.contains("the script's main chunk"), "{n}");
     assert!(!n.contains("the run's trace budget"), "{n}");
 }

@@ -49,6 +49,8 @@ SPEC = {
                      "word": (2, S('"abcdefgh", 1', '"abcdefgh", 5', '"\\255\\255\\255\\255", 1')),
                      "encrypt": (1, S('"x"', '"12345678"', '"attack at dawn!"', '"a much longer message, 3 blocks"'))}},
  "r04-xtea": {"fns": {"xtea": (2, S("0, 0", "1, 2", "0xFFFFFFFF, 0x80000000", "0x41424344, 0x45464748"))}},
+ "r15-budget-loader": {"fns": {"rc4": (2, S('"Key", "Plaintext"', '"a", "hello world, longer data 1234567890"', '"0123456789abcdef0123456789abcdef", "x"', '"Secret", ""')),
+                               "xtea": (2, S("0, 0", "1, 2", "0xFFFFFFFF, 0x80000000", "0x41424344, 0x45464748"))}},
  "r05-toy-spn": {"fns": {"encrypt": (2, S('"spn test", "k3y!"', '"hello", "abc"', '"abcdefghijkl", "longerkey123"', '"z", "q"')),
                          "round_keys": (1, S('"k3y!"', '"ab"')),
                          "spn_block": (2, S('{1, 2, 3, 4}, round_keys("k3y!")', '{255, 0, 255, 0}, round_keys("zz")'))}},

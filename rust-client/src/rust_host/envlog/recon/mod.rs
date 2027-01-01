@@ -140,6 +140,7 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
     // Functions whose own trace stopped (the rest of the run was still traced).
     let mut big: Vec<(String, u32, u64)> = Vec::new(); // (name, calls, most ops)
     let mut full: Vec<(String, u32, u64)> = Vec::new();
+    let mut half: Vec<(String, u32, u64)> = Vec::new();
     let mut plumb = 0u32;
     for (_f, proto, why, ops) in &g.rcuts {
         if *why == 2 {
@@ -147,7 +148,11 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
             continue;
         }
         let n = proto_label(&g, *proto);
-        let list = if *why == 3 { &mut full } else { &mut big };
+        let list = match *why {
+            3 => &mut full,
+            4 => &mut half,
+            _ => &mut big,
+        };
         match list.iter_mut().find(|b| b.0 == n) {
             Some(b) => {
                 b.1 += 1;
@@ -166,6 +171,15 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
         parts.push(format!(
             "not rebuilt in full, a call ran past the {} ops one call may trace{deep}: {}{more}; what they called after that was traced on its own",
             thousands(region_ops),
+            shown.join(", ")
+        ));
+    }
+    if !half.is_empty() {
+        let shown: Vec<String> = half.iter().take(6).map(|(n, _, o)| format!("{n} (at {} ops)", thousands(*o))).collect();
+        let more = if half.len() > 6 { format!(" and {} more", half.len() - 6) } else { String::new() };
+        parts.push(format!(
+            "not rebuilt in full, a call's records took too much of the trace's memory ({} MB){deep}: {}{more}; what ran after it was traced on its own",
+            run_words * 8 >> 20,
             shown.join(", ")
         ));
     }
@@ -213,6 +227,10 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
 
 /// Lifted statements past which a function is not rebuilt (see rebuild).
 const MAX_STMTS: usize = 12_000;
+/// A root whose scoring lift (helpers inline) is this many times MAX_STMTS is not rebuilt: calls
+/// to helpers shorten a body, but not by this much (the corpus' largest cipher: about 4,000
+/// statements inline).
+const SCORED_SLACK: usize = 4;
 
 /// "12,345"
 fn thousands(n: u64) -> String {
@@ -272,11 +290,35 @@ struct Cand {
     frame: u32,
     score: u32,
     size: u32,
+    /// Statements of its scoring lift (no helpers: their bodies written inline).
+    stmts: u32,
+}
+
+/// ROVE_RECON_DEBUG: a step that took 20 ms or more (where the reconstruction's time goes).
+fn slow(what: &str, t: Instant) {
+    let ms = t.elapsed().as_millis();
+    if ms >= 20 && std::env::var("ROVE_RECON_DEBUG").is_ok() {
+        eprintln!("recon: {what} took {ms} ms");
+    }
+}
+
+/// Records a candidate not rebuilt for its size (named in the log's note).
+fn too_large(g: &Graph, root: u32, stmts: usize) {
+    let n = frame_label(g, root);
+    LARGE.with(|l| {
+        let mut l = l.borrow_mut();
+        if !l.iter().any(|x| x.0 == n) {
+            l.push((n, stmts));
+        }
+    });
 }
 
 /// Every algorithm root in the graph, rebuilt and checked.
 pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<ReconAlg> {
+    let t0 = Instant::now();
     let ix = Index::new(g);
+    slow("index", t0);
+    let t0 = Instant::now();
     let none: HashMap<u32, u32> = HashMap::new();
     // Candidates: frames with parameters whose data feeds crypto-ish ops.
     let mut per_closure: HashMap<u32, u32> = HashMap::new();
@@ -342,10 +384,11 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
             eprintln!("recon: frame {fi} {:?} size {size}: score {} useful {useful} stmts {} outputs {:?} opaque {:?}", fn_name(g, fi as u32), lf.score, lf.stmts.len(), lf.outputs, lf.opaque);
         }
         if lf.score >= 8 && useful {
-            cands.push(Cand { frame: fi as u32, score: lf.score, size });
+            cands.push(Cand { frame: fi as u32, score: lf.score, size, stmts: lf.stmts.len() as u32 });
             qual.insert(fi as u32);
         }
     }
+    slow("scoring", t0);
     // Roots: the outermost candidates.
     cands.sort_by(|a, b| b.size.cmp(&a.size).then(a.frame.cmp(&b.frame)));
     let mut roots: Vec<&Cand> = Vec::new();
@@ -393,6 +436,10 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
     by_closure.sort_by(|a, b| b.2.cmp(&a.2));
     let mut algs = Vec::new();
     let mut done: HashSet<u32> = HashSet::new();
+    // The scoring lift's size per root frame: a root far past the limit is not rebuilt at all
+    // (its helper search and twelve more lifts took seconds, past the time limit, on Luraph's
+    // and Prometheus' loaders, only for the result to be rejected as too large).
+    let scored: HashMap<u32, u32> = cands.iter().map(|c| (c.frame, c.stmts)).collect();
     let mut queue: std::collections::VecDeque<(u32, Vec<u32>)> = by_closure.iter().take(MAX_ALGS).map(|(c, f, _)| (*c, f.clone())).collect();
     while let Some((cl, frames)) = queue.pop_front() {
         if algs.len() >= MAX_ALGS || over() {
@@ -401,7 +448,19 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
         if !done.insert(cl) {
             continue;
         }
-        if let Some((a, helpers)) = rebuild(g, &ix, cl, &frames, secret) {
+        if let Some(&n) = frames.first().and_then(|f| scored.get(f)) {
+            if n as usize > MAX_STMTS * SCORED_SLACK {
+                if std::env::var("ROVE_RECON_DEBUG").is_ok() {
+                    eprintln!("recon: frame {} scored at {n} statements, over {}: not rebuilt", frames[0], MAX_STMTS * SCORED_SLACK);
+                }
+                too_large(g, frames[0], n as usize);
+                continue;
+            }
+        }
+        let tr = Instant::now();
+        let rb = rebuild(g, &ix, cl, &frames, secret);
+        slow(&format!("rebuild of frame {}", frames[0]), tr);
+        if let Some((a, helpers)) = rb {
             // Partial: its helpers, verified on their own, come next (TEA inside a padding wrapper).
             if a.status != "verified" {
                 for (hc, hf, score) in helpers {
@@ -493,7 +552,7 @@ fn write_fn(g: &Graph, lf: &Lifted, nm: &mut Names, name: &str) -> (emit::FnText
     let txt = emit::emit_fn(g, lf, &rl, nm, name, params.clone(), lf.hints.clone());
     for p in &params {
         if !before.contains(p) {
-            nm.used.remove(p);
+            nm.release(p);
         }
     }
     (txt, rl, lf.clone())
@@ -610,7 +669,11 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     closures.sort_by(|a, b| b.1.cmp(&a.1));
     let mut helpers: HashMap<u32, u32> = HashMap::new();
     let mut hlist: Vec<Helper> = Vec::new();
+    let th = Instant::now();
     for (hc, _) in closures.iter().take(24) {
+        if over() {
+            return None;
+        }
         let hframes: Vec<u32> = inner.iter().copied().filter(|x| g.frames[*x as usize].closure == *hc && g.frames[*x as usize].rets.is_some()).take(12).collect();
         if hframes.is_empty() {
             continue;
@@ -652,13 +715,27 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         let name = fn_name(g, hframes[0]).unwrap_or_else(|| format!("helper{}", idx + 1));
         hlist.push(Helper { closure: *hc, lf, name, frames: hframes });
     }
-    // The root's invocations.
+    slow("helper search", th);
+    // The root's invocations. The first one over the limit ends it (the other eleven were lifted
+    // too before, each as large).
+    let tl = Instant::now();
     let mut lifted: Vec<Lifted> = Vec::new();
     for f in frames.iter().take(12) {
+        if over() {
+            return None;
+        }
         if let Some(lf) = lift(g, ix, *f, &helpers, 4_000_000) {
+            if lifted.is_empty() && lf.stmts.len() > MAX_STMTS {
+                if std::env::var("ROVE_RECON_DEBUG").is_ok() {
+                    eprintln!("recon: {} statements, over {MAX_STMTS}: not rebuilt", lf.stmts.len());
+                }
+                too_large(g, root, lf.stmts.len());
+                return None;
+            }
             lifted.push(lf);
         }
     }
+    slow("root lifts", tl);
     // A captured table without a name whose values came from math.random: "keys".
     let entry0 = g.frames[root as usize].first;
     let mut lifted = lifted;
@@ -686,16 +763,7 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     // in the recon corpus is about 4,000): writing it out ignored the time limit (qa1's fib(20),
     // 54,726 statements, took 20 s past it).
     if lf0.stmts.len() > MAX_STMTS {
-        if std::env::var("ROVE_RECON_DEBUG").is_ok() {
-            eprintln!("recon: {} statements, over {MAX_STMTS}: not rebuilt", lf0.stmts.len());
-        }
-        let n = frame_label(g, root);
-        LARGE.with(|l| {
-            let mut l = l.borrow_mut();
-            if !l.iter().any(|x| x.0 == n) {
-                l.push((n, lf0.stmts.len()));
-            }
-        });
+        too_large(g, root, lf0.stmts.len());
         return None;
     }
     let root_name = emit::sanitize(&fn_name(g, root).unwrap_or_else(|| match g.proto_of_frame(root) {
@@ -719,7 +787,9 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         fns.push(t);
         texts_lf.push((h.name.clone(), lfx, rl));
     }
+    let tw = Instant::now();
     let (rt, rrl, lfx) = write_fn(g, &lf0, &mut nm, &root_fn);
+    slow("write_fn root", tw);
     rolled_loops.push((root_fn.clone(), rt.loops.clone()));
     texts_lf.push((root_fn.clone(), lfx, rrl));
     fns.push(rt);
@@ -924,7 +994,9 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     let mut detail_fail: Option<String> = None;
     let mut results: Vec<(bool, String)> = Vec::new();
     let mut inv_ok = false;
+    let tv = Instant::now();
     let checked = if over() { Err("not checked: the reconstruction's time ran out".to_string()) } else { verify::run(&program, remaining()) };
+    slow("verify", tv);
     match checked {
         Ok(res) => {
             let inv_res: Vec<bool> = res.iter().skip(calls.len()).map(|r| r.ok).collect();
@@ -988,7 +1060,9 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
         format!("{matched} of {ncalls} recorded calls reproduced, but see below")
     };
     let const_vals: Vec<Vec<f64>> = nm.consts.iter().map(|(_, v)| v.iter().filter_map(|x| x.as_num()).collect()).collect();
+    let ts = Instant::now();
     let structure = structure::describe(g, &texts_lf, &rolled_loops, &fns, &captured_desc, &captured_vals, &const_vals);
+    slow("structure", ts);
     // The block as it goes in the log: a verified one asserts its replays (no output, nothing
     // else touched); a partial one lists what the check found.
     let mut code = vec!["do".to_string()];

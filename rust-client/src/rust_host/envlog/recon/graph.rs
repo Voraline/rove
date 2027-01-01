@@ -206,7 +206,7 @@ pub struct Graph {
     pub cut: bool,
     pub ops: u64,
     /// Regions the engine stopped alone (RCUT): (root frame, or NONE when its records were
-    /// rolled back out of the stream; root proto id; why: 1 its op budget, 2 plumbing; ops it
+    /// rolled back out of the stream; root proto id; why: 1 its op budget, 2 plumbing, 3 the run's memory full, 4 half the run's memory in its records; ops it
     /// had traced). Their open frames were unwound.
     pub rcuts: Vec<(u32, u32, u8, u64)>,
     // replay state

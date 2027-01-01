@@ -16,6 +16,9 @@ pub struct Names {
     pub used: HashSet<String>,
     /// Constant tables made for per-iteration constants (name, values).
     pub consts: Vec<(String, Vec<Val>)>,
+    /// base -> i: base2 .. base{i-1} are all taken (fresh starts there; it counted up from 2
+    /// every time, 72 million tries for a function with 12,000 locals named x).
+    next: HashMap<String, u32>,
 }
 
 impl Names {
@@ -28,20 +31,29 @@ impl Names {
         ] {
             used.insert(k.to_string());
         }
-        Names { tables: HashMap::new(), states: HashMap::new(), helpers: Vec::new(), helper_pure: Vec::new(), used, consts: Vec::new() }
+        Names { tables: HashMap::new(), states: HashMap::new(), helpers: Vec::new(), helper_pure: Vec::new(), used, consts: Vec::new(), next: HashMap::new() }
     }
     pub fn fresh(&mut self, base: &str) -> String {
         let base = sanitize(base);
         if self.used.insert(base.clone()) {
             return base;
         }
-        for i in 2.. {
+        let from = self.next.get(&base).copied().unwrap_or(2);
+        for i in from.. {
             let n = format!("{base}{i}");
             if self.used.insert(n.clone()) {
+                self.next.insert(base, i + 1);
                 return n;
             }
         }
         unreachable!()
+    }
+    /// A name is free again (a function's parameters, once it is written): the smallest free
+    /// suffix may now be lower than the hints say.
+    pub fn release(&mut self, n: &str) {
+        if self.used.remove(n) {
+            self.next.clear();
+        }
     }
 }
 
@@ -199,11 +211,17 @@ pub fn emit_fn(g: &Graph, lf: &Lifted, rl: &Rolled, nm: &mut Names, name: &str, 
         nstmts: 0,
         hints,
     };
+    let dbg = std::env::var("ROVE_RECON_DEBUG").is_ok();
+    let t0 = std::time::Instant::now();
     em.count_uses();
     em.plan_inline();
+    let t1 = t0.elapsed().as_millis();
     let header = format!("local function {name}({})", em.params.join(", "));
     let items = rl.items.clone();
     em.block(&items);
+    if dbg && t0.elapsed().as_millis() >= 20 {
+        eprintln!("recon: emit {name}: plan {t1} ms, block {} ms, {} lines, {} bytes", t0.elapsed().as_millis() - t1, em.lines.len(), em.lines.iter().map(|l| l.len()).sum::<usize>());
+    }
     let outs: Vec<String> = rl.outs.iter().map(|o| em.gx(o).s).collect();
     if !outs.is_empty() {
         let l = format!("return {}", outs.join(", "));
@@ -283,15 +301,6 @@ impl<'a> Em<'a> {
         }) || s.args.iter().any(|a| matches!(a, Ex::State(_)))
     }
 
-    /// Reads a loop-carried variable (itself or through what is inlined into it).
-    fn reads_carry(&self, t: u32) -> bool {
-        self.rl.gen[t as usize].iter().any(|g| match g {
-            Gx::Carry(..) | Gx::After(..) => true,
-            Gx::Ref(x, 0) => *x < t && self.inl.contains(x) && self.reads_carry(*x),
-            _ => false,
-        })
-    }
-
     fn carried(&self, t: u32) -> bool {
         self.rl.owner[t as usize].is_some_and(|l| self.rl.loops[l as usize].carried.contains_key(&t))
     }
@@ -312,6 +321,10 @@ impl<'a> Em<'a> {
             }
         }
         let n = self.lf.stmts.len() as u32;
+        // Whether each statement reads a loop-carried variable (itself or through what is inlined
+        // into it), from its operands' (decided first: an operand comes before its user). The
+        // recursive form walked every inlined chain again for each statement on it.
+        let mut rcv: Vec<bool> = vec![false; n as usize];
         // The return statement is the last user of all.
         for g in &self.rl.outs {
             if let Gx::Ref(x, 0) = g {
@@ -319,6 +332,11 @@ impl<'a> Em<'a> {
             }
         }
         for t in 0..n {
+            rcv[t as usize] = self.rl.gen[t as usize].iter().any(|g| match g {
+                Gx::Carry(..) | Gx::After(..) => true,
+                Gx::Ref(x, 0) => *x < t && self.inl.contains(x) && rcv[*x as usize],
+                _ => false,
+            });
             if !self.live(t) || self.uses.get(&t).copied().unwrap_or(0) != 1 {
                 continue;
             }
@@ -342,7 +360,7 @@ impl<'a> Em<'a> {
                 continue;
             }
             let mem = self.reads_memory(t);
-            let rc = self.reads_carry(t);
+            let rc = rcv[t as usize];
             let mut ok = true;
             for m in (t + 1)..u.min(n) {
                 if !self.live(m) {

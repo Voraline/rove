@@ -1,5 +1,5 @@
 {
-    "_doc": "envrecon corpus expectations (31 Dec). Variants: plain (tests/plain), 1l (obf.py oneline), vm (obf.py vm: XOR-encrypted source in a buffer, loadstring'd, builtins through tables), mkvm (mkvm2.py: every script function a closure of one interpreter proto, registers in tables). verify = the log's reconstruction must say verified for that variant; no_verify = it must NOT say verified (status partial or none). structure/alg/rounds: substrings the reconstruction header must contain. Outputs are compared with the run's own recorded outputs (r00 uses math.random). <variant>_structure (e.g. mkvm_structure) replaces structure for that variant: mkvm keeps no debug names, so name-dependent strings (for n = 1, #data) cannot appear there. absent: substrings the reconstruction header must NOT contain (a wrong name). r11-r14 were written by the review (31 Dec) without looking at the lifter; gen/gencheck.py also runs every reconstruction on fresh inputs against the original function.",
+    "_doc": "envrecon corpus expectations (31 Dec). Variants: plain (tests/plain), 1l (obf.py oneline), vm (obf.py vm: XOR-encrypted source in a buffer, loadstring'd, builtins through tables), mkvm (mkvm2.py: every script function a closure of one interpreter proto, registers in tables). verify = the log's reconstruction must say verified for that variant; no_verify = it must NOT say verified (status partial or none). structure/alg/rounds: substrings the reconstruction header must contain. Outputs are compared with the run's own recorded outputs (r00 uses math.random). <variant>_structure (e.g. mkvm_structure) replaces structure for that variant: mkvm keeps no debug names, so name-dependent strings (for n = 1, #data) cannot appear there. absent: substrings the reconstruction header must NOT contain (a wrong name). r11-r14 were written by the review (31 Dec) without looking at the lifter; gen/gencheck.py also runs every reconstruction on fresh inputs against the original function. r15 (envbudget, 31 Dec): the owner's budget case in small: a LuaAuth-shaped loader runs several million ops in one call before RC4 + XTEA; one run-wide budget rebuilt nothing after the loader, per-call budgets cut the loader alone (the log must say so) and rebuild both ciphers.",
     "r00-feistel": {
         "variants": [
             "plain",
@@ -316,6 +316,29 @@
         ],
         "captured": [
             "from math.random"
+        ]
+    },
+    "r15-budget-loader": {
+        "variants": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "verify": [
+            "plain",
+            "1l",
+            "vm"
+        ],
+        "alg": [
+            "RC4",
+            "XTEA, 32 rounds"
+        ],
+        "structure": [
+            "KSA",
+            "PRGA"
+        ],
+        "also": [
+            "a call ran past the 1,000,000 ops one call may trace"
         ]
     }
 }

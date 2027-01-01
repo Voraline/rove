@@ -47,7 +47,9 @@
 // region's records after its start, is rolled back: its records leave the stream
 // (what it interned, described or snapshotted is forgotten again; the moves and
 // frees that happened meanwhile are kept), so a cut costs the run's budgets
-// nothing. The run-wide budgets (traced ops, words) still stop everything (CUT):
+// nothing. A region that cannot be taken back stops alone once its records pass a
+// quarter of what was free at its start (4).
+// The run-wide budgets (traced ops, words) still stop everything (CUT):
 // they bound the memory; a region that would overflow them is cut (rolled back)
 // instead while it can be, and the run stops only when nearly full. A function
 // whose region was cut starts no more regions.
@@ -85,6 +87,7 @@ struct ReconRegion
     bool alive;
     uint64_t ops;
     uint64_t arith; // arithmetic / bit / byte ops seen (the plumbing test)
+    size_t w0;      // the stream's size when it started (its records bound: half the run's)
 };
 
 enum
@@ -507,7 +510,7 @@ static bool recon_new_region(RoveRecon* R, Closure* cl, Proto* p, uint32_t* rg)
     if (!ok)
         return false;
     *rg = uint32_t(R->regions.size());
-    R->regions.push_back(ReconRegion{0, recon_proto(R, p), cl, true, 0, 0});
+    R->regions.push_back(ReconRegion{0, recon_proto(R, p), cl, true, 0, 0, R->w.size()});
     // The newest region can be rolled back (the one before cannot any more).
     R->mark_region = *rg;
     R->mark_ok = true;
@@ -763,6 +766,18 @@ frame_known:
                 G.arith++;
         }
         int why = G.ops > R->region_ops ? 1 : (G.ops == PLUMB_OPS && G.arith * 1024 < PLUMB_OPS) ? 2 : 0;
+        // A region that can no longer be taken back (other records follow its own) stops alone
+        // once its records pass a quarter of what was free when it started (4; its records stay).
+        // Deep's per-call op budget (8x) outgrew its record memory (4x): LuaAuth's main chunk,
+        // its decompressor and a callback, each too interleaved to be taken back, filled all of
+        // it and stopped the run for what came after. (The newest region is taken back when the
+        // memory is full, at no cost: no bound for it.)
+        if (!why && (G.ops & 1023) == 0 && R->w.size() > G.w0 && !(R->mark_ok && R->mark_region == F.region))
+        {
+            size_t free0 = R->max_words > G.w0 ? R->max_words - G.w0 : 0;
+            if (R->w.size() - G.w0 > (free0 >> 2))
+                why = 4;
+        }
         if (!why && (R->traced > R->max_ops || R->w.size() > R->max_words))
         {
             if (!(R->mark_ok && R->mark_region == F.region))

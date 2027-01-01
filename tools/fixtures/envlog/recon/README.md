@@ -23,4 +23,8 @@ not, the structure / algorithm substrings, the checked Feistel inverse). The uni
 same inputs (math.random patched to the recorded draws); a verified block that does not generalise
 fails it. r11-r14 (ARX with rotates, a 16-round Feistel incl. its mkvm form, an xorshift32
 keystream, a shuffled substitution table) were written by the review without looking at the lifter.
+`r15-budget-loader` (envbudget, 31 Dec): the owner's 11,982,989-op LuaAuth run in small: a loader unpacks a
+payload in one call of several million ops (an adaptive bit decoder called ~150,000 times) before RC4 and
+XTEA run. Under one run-wide trace budget nothing after the loader was rebuilt; with per-call budgets the
+loader is cut alone (the log says so) and both ciphers are rebuilt and verified in all three forms.
 Baseline (crypto build efee5bda5): every variant prints the same outputs as its plain form.
