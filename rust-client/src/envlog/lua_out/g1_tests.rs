@@ -487,3 +487,21 @@ fn simulated_input_keys_are_read_up_front() {
     let t = mk(false);
     assert!(!t.contains("local _ = {Enum"), "{t}");
 }
+
+/// E2 #6 + OB_31 together: a hooked script function (it stays the script's
+/// own, not a game function) and its later call through the same value are
+/// one stub, so replaying the call runs the hook.
+#[test]
+fn a_hooked_script_function_and_its_call_are_one_stub() {
+    let mut b = B::new("hookscript.lua");
+    let target = Value::Func { vid: 50, kind: FuncKind::Script, name: Some("target".into()), line: 3, params: vec![], vararg: true };
+    let repl = func(51, None, 5, &[]);
+    b.ev(1, 5, call(exec("hookfunction"), None, vec![target, repl], Some(vec![func(52, Some("target"), 3, &[])])));
+    b.ev(1, 6, call(Callee::ScriptFunc { vid: 50, name: Some("target".into()), line: 3 }, None, vec![], Some(vec![s("unlocked")])));
+    let out = render_ok(&b.log);
+    let t = &out.text;
+    assert!(t.contains("hookfunction(target, function("), "{t}");
+    assert!(t.contains("script function target, line 3"), "{t}");
+    assert!(!t.contains("game function"), "{t}");
+    assert!(t.lines().any(|l| l.starts_with("target()")), "{t}");
+}

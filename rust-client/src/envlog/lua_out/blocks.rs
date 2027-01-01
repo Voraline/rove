@@ -434,6 +434,9 @@ pub struct Renderer<'a> {
     defs_made: u64,
     /// The callee of the call being written.
     cur_callee: Option<String>,
+    /// The function a hookfunction / replaceclosure call being written hooks
+    /// (its first argument), so only that argument gets the shared stub.
+    hook_target: Option<Vid>,
     /// Tables bound at their first use as an argument -> the literal then.
     arg_tables: HashMap<Vid, Value>,
     nil_ix: usize,
@@ -484,6 +487,7 @@ impl<'a> Renderer<'a> {
             no_table_defs: 0,
             cur_ret: Vec::new(),
             cur_callee: None,
+            hook_target: None,
             defs_made: 0,
             arg_tables: HashMap::new(),
             nil_ix: 0,
@@ -1173,6 +1177,24 @@ impl<'a> Renderer<'a> {
                 let what = format!("game function {}{}", name.as_deref().unwrap_or("?"), script.as_deref().map(|s| format!(" from {s}:{line}")).unwrap_or_default());
                 Expr::p(self.stub_callee(key, &hint, &what, seq))
             }
+            // The same for a script function the script hooks (it stays the
+            // script's own, E2 #6) when the log has no body for it: one stub,
+            // bound by its vid, is hooked here and called later (the call's
+            // `Callee::ScriptFunc` looks the same vid up), so replaying the
+            // call runs the hook (s68 / owner's OB test OB_31).
+            Value::Func { vid, kind: FuncKind::Script, name, line, .. }
+                if self.hook_target == Some(*vid)
+                    && !self.an.func_multi.contains(vid)
+                    && !self.an.func_group.contains_key(vid)
+                    && !self.an.hook_orig.contains(vid) =>
+            {
+                let hint = name.as_deref().map(sanitize).filter(|s| !s.is_empty()).unwrap_or_else(|| "target".into());
+                let what = match name.as_deref() {
+                    Some(n) if !n.is_empty() => format!("script function {n}, line {line}"),
+                    _ => format!("script function, line {line}"),
+                };
+                Expr::p(self.stub_callee(VKey::Vid(*vid), &hint, &what, seq))
+            }
             Value::Func { vid, kind, name, line, params, vararg } => {
                 let (keys, _) = self.keys_of(v);
                 let multi = self.an.func_multi.contains(vid);
@@ -1850,11 +1872,20 @@ impl<'a> Renderer<'a> {
             EventKind::Call { callee, .. } => callee_name(callee).map(str::to_string),
             _ => None,
         };
+        let target = match kind {
+            EventKind::Call { args, .. } if matches!(callee.as_deref(), Some("hookfunction" | "replaceclosure" | "hookfunc")) => match args.first() {
+                Some(Value::Func { vid, .. }) => Some(*vid),
+                _ => None,
+            },
+            _ => None,
+        };
         let saved = std::mem::replace(&mut self.cur_ret, ret_vids);
         let saved_callee = std::mem::replace(&mut self.cur_callee, callee);
+        let saved_target = std::mem::replace(&mut self.hook_target, target);
         let st = self.stmt_for_inner(e, idx, kind, allow_def);
         self.cur_ret = saved;
         self.cur_callee = saved_callee;
+        self.hook_target = saved_target;
         st
     }
 

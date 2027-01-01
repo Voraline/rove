@@ -18,7 +18,7 @@ for name, e in exp.items():
         elif os.path.exists(wp):
             log = open(wp, errors="replace").read(); lines = []
             for l in log.splitlines():
-                m = re.match(r"-- ===== reconstructed algorithm \d+ of \d+: (.*) =====$", l)
+                m = re.match(r"-- ===== reconstructed algorithm \d+ of \d+: (.*?)(?: =====|\u2026)$", l)  # a long heading is cut with "…"
                 if m: lines.append("== " + m.group(1)); continue
                 for pre in ("structure:", "partial:", "inverse:"):
                     if l.startswith("-- " + pre): lines.append(l[3:])
