@@ -312,7 +312,11 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     hook_runs_seen(log, &mut a.hook_ran);
     for (i, e) in events.iter().enumerate() {
         a.thread_events.entry(e.tid).or_default().push(i);
-        if let EventKind::Index { target: t @ Value::Instance { .. }, key, value: Value::Func { vid, kind: crate::envlog::model::FuncKind::C, .. } } = &e.kind {
+        // A C method read off an object (an instance, signal, enum,
+        // userdata or connection: `game.ChildAdded.Connect`,
+        // `Enum.Axis.Z.IsA`), so a later use of the function replays as
+        // that member.
+        if let EventKind::Index { target: t @ (Value::Instance { .. } | Value::Signal { .. } | Value::Enum { .. } | Value::Userdata { .. } | Value::Conn { .. }), key, value: Value::Func { vid, kind: crate::envlog::model::FuncKind::C, .. } } = &e.kind {
             if super::literal::is_ident(key) {
                 a.c_member_of.entry(*vid).or_insert((e.seq, t.clone(), key.clone()));
             }

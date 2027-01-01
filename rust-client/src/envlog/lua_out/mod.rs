@@ -24,6 +24,8 @@ mod tests;
 mod identity_tests;
 #[cfg(test)]
 mod e1_tests;
+#[cfg(test)]
+mod g1_tests;
 
 use std::collections::{HashMap, HashSet};
 
