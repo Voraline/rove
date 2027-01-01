@@ -224,9 +224,9 @@ pub(crate) fn finish(lua: &Lua, names: &HashMap<usize, String>, secret: &dyn Fn(
 fn finish_spilled(mut sp: Box<spill::DeepSpill>, out: &ReconOut, ds: DeepOut, cnames: HashMap<u64, String>, secret: &dyn Fn(&[u8]) -> bool, mult: u64) -> Finished {
     let t0 = Instant::now();
     sp.finish();
-    let (lost, bytes, words) = {
+    let (lost, bytes, words, mem_bytes, why_mem) = {
         let s = sp.stats.lock().unwrap();
-        (s.lost, s.bytes, s.words)
+        (s.lost, s.bytes, s.words, s.mem_bytes, s.error.clone())
     };
     set_deadline(mult);
     DROPPED.with(|d| d.set(0));
@@ -236,18 +236,24 @@ fn finish_spilled(mut sp: Box<spill::DeepSpill>, out: &ReconOut, ds: DeepOut, cn
     let mut g0 = Graph::new(HashMap::new());
     let mut side = std::mem::take(&mut sp.side);
     g0.prepass(&side.dict);
-    let mut root_of: HashMap<u32, u32> = HashMap::with_capacity(side.enters.len());
-    for (serial, parent) in &side.enters {
-        let root = if *parent == 0 { *serial } else { root_of.get(parent).copied().unwrap_or(*parent) };
-        root_of.insert(*serial, root);
-    }
+    // serial -> its records are dropped (its region was taken back). By index, not hashed: it is
+    // read for every record of the trace (tens of millions), and SipHash there cost seconds.
     let rolled: HashSet<u32> = side.rolled.iter().copied().collect();
+    let mut drop_serial: Vec<bool> = Vec::new();
+    if !rolled.is_empty() {
+        let max = side.enters.iter().map(|(s, _)| *s as usize).max().unwrap_or(0);
+        let mut root_of: Vec<u32> = vec![0; max + 1];
+        drop_serial = vec![false; max + 1];
+        for (serial, parent) in &side.enters {
+            let p = *parent as usize;
+            let root = if *parent == 0 { *serial } else { root_of.get(p).copied().filter(|r| *r != 0).unwrap_or(*parent) };
+            root_of[*serial as usize] = root;
+            drop_serial[*serial as usize] = rolled.contains(&root);
+        }
+    }
     let nwin = side.windows + 1;
     let side_cuts = std::mem::take(&mut side.rcuts);
     drop(side);
-    if rolled.is_empty() {
-        root_of = HashMap::new();
-    }
     if std::env::var("ROVE_RECON_DEBUG").is_ok() {
         eprintln!("recon: deep pass 1 {} ms: {} words, {} regions taken back, {nwin} windows", t0.elapsed().as_millis(), words, rolled.len());
     }
@@ -288,8 +294,15 @@ fn finish_spilled(mut sp: Box<spill::DeepSpill>, out: &ReconOut, ds: DeepOut, cn
         }
     };
     let mut buf: Vec<u64> = Vec::new();
+    // ROVE_RECON_DUMP=<file>: the raw stream as read back (measurement, as stats.rs for a normal trace).
+    let mut dump = std::env::var("ROVE_RECON_DUMP").ok().and_then(|p| std::fs::File::create(p).ok());
     if let Some(rd) = sp.reader() {
         for ch in rd {
+            if let Some(f) = dump.as_mut() {
+                use std::io::Write;
+                let b = unsafe { std::slice::from_raw_parts(ch.as_ptr() as *const u8, ch.len() * 8) };
+                let _ = f.write_all(b);
+            }
             if over() {
                 break; // (the windows not read yet are counted below)
             }
@@ -301,7 +314,7 @@ fn finish_spilled(mut sp: Box<spill::DeepSpill>, out: &ReconOut, ds: DeepOut, cn
                 let mut i = 0usize;
                 while i < ch.len() {
                     let Some(n) = spill::rec_len(&ch, i) else { break };
-                    let drop = spill::rec_serial(&ch, i).and_then(|s| root_of.get(&s)).is_some_and(|r| rolled.contains(r));
+                    let drop = spill::rec_serial(&ch, i).is_some_and(|s| drop_serial.get(s as usize).copied().unwrap_or(false));
                     if !drop {
                         buf.extend_from_slice(&ch[i..(i + n).min(ch.len())]);
                     }
@@ -344,10 +357,12 @@ fn finish_spilled(mut sp: Box<spill::DeepSpill>, out: &ReconOut, ds: DeepOut, cn
     algs.truncate(MAX_ALGS);
     let mut rep: Vec<String> = Vec::new();
     let folded = if ds.skips > 0 { format!(", plus {} ops run in {} loop(s) that repeated themselves (followed, not recorded: folded)", thousands(ds.skipped), thousands(ds.skips as u64)) } else { String::new() };
-    rep.push(format!("Reconstruction (trace deep): {} ops recorded in {} call(s){folded}.", thousands(out.ops), thousands(out.regions as u64)));
+    let hwm = peak_rss_mb().map(|m| format!(" The worker's peak memory so far: {m} MB.")).unwrap_or_default();
+    rep.push(format!("Reconstruction (trace deep): {} ops recorded in {} call(s){folded}.{hwm}", thousands(out.ops), thousands(out.regions as u64)));
     rep.push(format!(
-        "  records: {} MB on disk ({} MB before compression), rebuilt as {} window(s) of at most {} nodes in {:.1} s{}",
+        "  records: {} MB {} ({} MB before compression), rebuilt as {} window(s) of at most {} nodes in {:.1} s{}",
         (bytes + (1 << 19)) >> 20,
+        if mem_bytes == 0 { "on disk" } else if mem_bytes >= bytes { "compressed, in memory" } else { "compressed, on disk and in memory" },
         (words * 8 + (1 << 19)) >> 20,
         nwin,
         thousands(peak_nodes as u64),
@@ -392,11 +407,21 @@ fn finish_spilled(mut sp: Box<spill::DeepSpill>, out: &ReconOut, ds: DeepOut, cn
     if ds.retraced > 0 {
         rep.push(format!("  traced again: {} later call(s) of functions whose first call was cut", ds.retraced));
     }
+    let why_mem = why_mem.unwrap_or_else(|| "the disk was not used".into());
     if lost {
-        rep.push("  the records past 1 GB (compressed) were not kept: the end of the trace is missing".into());
+        rep.push(format!("  the end of the trace is missing: records past {} MB (compressed) were not kept ({why_mem})", bytes >> 20));
+    } else if mem_bytes > 0 {
+        rep.push(format!("  {} MB of the records were kept in memory, not on disk ({why_mem})", (mem_bytes + (1 << 19)) >> 20));
     }
     let note = build_note(&cuts, out, late, t0, mult);
     (algs, note, rep, None)
+}
+
+/// The process's peak resident memory (VmHWM), in MB (Linux).
+fn peak_rss_mb() -> Option<u64> {
+    let st = std::fs::read_to_string("/proc/self/status").ok()?;
+    let l = st.lines().find(|l| l.starts_with("VmHWM:"))?;
+    Some(l.split_whitespace().nth(1)?.parse::<u64>().ok()? >> 10)
 }
 
 /// The note under the section: what was not rebuilt and why (and deep's report first).
@@ -841,7 +866,8 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
         }
     };
     while algs.len() < MAX_ALGS && !over() {
-        let Some((cl, frames)) = queue.pop_front().or_else(|| spare.pop_front()) else { break };
+        // (the roots past the first MAX_ALGS: deep only, a normal trace rebuilds what it did)
+        let Some((cl, frames)) = queue.pop_front().or_else(|| if deep_rebuild() { spare.pop_front() } else { None }) else { break };
         // (a normal trace: once per closure, as before envdeep)
         if frames.is_empty() || !done.insert((cl, if deep_rebuild() { frames[0] } else { u32::MAX })) {
             continue;
