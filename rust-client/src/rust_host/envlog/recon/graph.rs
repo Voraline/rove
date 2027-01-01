@@ -1271,7 +1271,9 @@ impl Graph {
                 let gen = self.nodes[p.args[0] as usize].val;
                 let st = self.nodes[p.args[1] as usize].val;
                 let c_iter = gen.tt == T_FN && self.fns.get(&(gen.bits as u32)).is_some_and(|d| d.is_c);
-                let table = if gen.tt == T_TABLE { gen } else if c_iter && st.tt == T_TABLE { st } else { Val::NIL };
+                // (FORGPREP of a table, and FORGPREP_INEXT of ipairs, leave the generator nil and
+                // the table in the state register: the VM's own table walk)
+                let table = if gen.tt == T_TABLE { gen } else if (c_iter || gen.tt == T_NIL) && st.tt == T_TABLE { st } else { Val::NIL };
                 if table.tt == T_TABLE && v.len() >= 2 && v[0].tt != T_NIL {
                     let lid = self.loop_id(f, pc);
                     let k = self.add(K::LoopIdx, 0, f, pc, &[], lid, 0, v[0]);

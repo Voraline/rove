@@ -497,3 +497,29 @@ print(acc)
     let code = |t: &str| t.lines().filter(|l| !l.starts_with("reconstruction") && !l.contains(" ms")).collect::<Vec<_>>().join("\n");
     assert_eq!(code(&a), code(&b));
 }
+
+/// A generic for over a table (ipairs, or the table itself): the VM walks it with the generator
+/// register nil and the table in the state one. The values read are the table's (MD5's
+/// `for _, v in ipairs({a0, b0, c0, d0})` at its end lost the whole data flow: nothing rebuilt).
+#[test]
+fn generic_for_over_a_table_keeps_the_data() {
+    for walk in ["ipairs(w)", "w"] {
+        let src = format!(
+            r#"
+local function enc(s, k)
+	local a, b, c = bit32.bxor(string.byte(s, 1), k), bit32.bxor(string.byte(s, 2), k), bit32.bxor(string.byte(s, 3), k)
+	local w = {{a, b, c}}
+	local out = {{}}
+	for _, v in {walk} do out[#out + 1] = string.format("%02x", bit32.band(v * 7, 255)) end
+	return table.concat(out)
+end
+print(enc("hello", 7), enc("abc", 9), enc("rove", 200))
+"#
+        );
+        let (log, _) = run(&src, json!({}));
+        let r = recon_text(&log);
+        let c = log.crypto.as_ref().expect("crypto");
+        let a = c.recon.iter().find(|a| a.name == "enc").unwrap_or_else(|| panic!("enc rebuilt ({walk}): {r}"));
+        assert_eq!(a.status, "verified", "{walk}: {r}");
+    }
+}
