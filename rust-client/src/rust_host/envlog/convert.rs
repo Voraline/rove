@@ -60,6 +60,7 @@ impl<'a> Conv<'a> {
         self.seen.clear();
         self.snaps.clear();
         self.strip_mt = None;
+        self.depth_max = 0;
     }
 
     fn vid(&self, run: &mut Run, ptr: usize) -> model::Vid {
@@ -189,7 +190,7 @@ impl<'a> Conv<'a> {
         if self.env_table(run, ptr).is_some() {
             return model::Value::Table { vid, array: vec![], hash: vec![], more: 0, depth_cut: true, mt: None };
         }
-        if depth >= caps.depth {
+        if depth >= if self.depth_max > 0 { self.depth_max } else { caps.depth } {
             return model::Value::Table { vid, array: vec![], hash: vec![], more: 0, depth_cut: true, mt: None };
         }
         let mut st = TabState { array: Vec::new(), hash: Vec::new(), more: 0, node_budget: caps.nodes_per_value, next_index: 1 };

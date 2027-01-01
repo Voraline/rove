@@ -111,6 +111,34 @@ fn unused_results_are_not_nothing_and_all_results_show() {
     assert!(lua.contains("function_L3(5) -- L6 script function (line 3) (results not used)"), "{lua}");
 }
 
+/// #17: a remote's arguments keep tables deeper than the usual 3 levels.
+#[test]
+fn remote_arguments_keep_deep_tables() {
+    let src = "local re = Instance.new('RemoteEvent') re.Name = 'Buy' re.Parent = workspace\n\
+        re:FireServer({nested = {deep = {1, 2, {3, {4, {5}}}}}})\n\
+        print({a = {b = {c = {d = 1}}}})\n";
+    let (log, lua) = run(src, json!({}), 3, 0);
+    fn depth(v: &Value) -> usize {
+        match v {
+            Value::Table { array, hash, depth_cut, .. } if !depth_cut => 1 + array.iter().chain(hash.iter().map(|(_, v)| v)).map(depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    let remote = log.events.iter().find_map(|e| match &e.kind {
+        EventKind::Call { callee: Callee::Method { method, .. }, args, .. } if method == "FireServer" => args.first().cloned(),
+        _ => None,
+    });
+    let remote = remote.unwrap_or_else(|| panic!("no FireServer: {}", dump(&log)));
+    assert_eq!(depth(&remote), 6, "{remote:?}");
+    assert!(lua.contains("{5}"), "{lua}");
+    // Other calls keep the usual depth.
+    let printed = log.events.iter().find_map(|e| match &e.kind {
+        EventKind::Call { callee: Callee::Builtin { name }, args, .. } if name == "print" => args.first().cloned(),
+        _ => None,
+    });
+    assert_eq!(printed.as_ref().map(depth), Some(3), "{printed:?}");
+}
+
 /// #23: an instance's path in an event is where it was then, not after a later Destroy or
 /// rename in the same frame.
 #[test]

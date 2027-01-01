@@ -607,6 +607,16 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     run.flush.pending.insert(r.token, p);
                     continue;
                 }
+                // A remote's payload keeps deeper tables (still under the
+                // node budgets).
+                let remote = if namecall {
+                    matches!(method.as_deref(), Some("FireServer" | "InvokeServer"))
+                } else {
+                    named.as_ref().is_some_and(|n| n.name.ends_with("FireServer") || n.name.ends_with("InvokeServer"))
+                };
+                if remote {
+                    conv.depth_max = convert::REMOTE_ARG_DEPTH;
+                }
                 for (i, a) in raw_args.iter().enumerate() {
                     let idx = v0 + 2 + i;
                     if code_arg && i == if named.as_ref().is_some_and(|n| n.name == "run_on_actor") { 1 } else { 0 } {
@@ -632,6 +642,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 }
                 conv.snaps.clear();
                 conv.strip_mt = None;
+                conv.depth_max = 0;
                 let (callee, self_) = if namecall {
                     let self_v = args.first().cloned();
                     let class = match &self_v {
