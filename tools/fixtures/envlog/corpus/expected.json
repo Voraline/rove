@@ -2767,7 +2767,7 @@
    ],
    "lua_contains": [
     "local mt = getrawmetatable(game)",
-    "mt.__namecall(game, \"Players\")",
+    "__namecall(game, \"Players\")",
     "local conn; conn = "
    ],
    "lua_not_contains": [
@@ -3497,7 +3497,7 @@
    "lua_regex": [
     "^for i = 2, 800, 2 do -- x400",
     "\\n\\tpcall\\(function\\(\\.\\.\\.\\)[^\\n]*\\n\\t\\tpcall\\(function\\(\\)[^\\n]*raised again right after as \"LPH:3: [^\\n]*\\n\\t\\t\\terror\\(i\\)",
-    "^hookfunction\\(function\\([^\\n]*, function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"OB_31 inside hook, was\", \"locked\"\\)",
+    "^(local \\w+; \\w+ = )?hookfunction\\(function\\([^\\n]*, function\\([^\\n]*\\n(\\t[^\\n]*\\n)*?\\tprint\\(\"OB_31 inside hook, was\", \"locked\"\\)",
     "game:HttpGet\\(\"https://example\\.com/\"\\)",
     "^R\\.folder\\w* = Instance\\.new\\(\"Folder\"\\)|\\tR\\.folder\\w* = Instance\\.new\\(\"Folder\"\\)",
     "^R\\.folder\\w*\\.Name = \"OB_07\"",
