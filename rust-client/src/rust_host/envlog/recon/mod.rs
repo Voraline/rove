@@ -1683,6 +1683,16 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     for g in guesses.iter().take(3) {
         notes.push(format!("note: {g}"));
     }
+    let mut unrolled: Vec<&String> = Vec::new();
+    for u in fns.iter().flat_map(|f| f.unrolled.iter()) {
+        if !unrolled.contains(&u) {
+            unrolled.push(u);
+        }
+    }
+    for u in unrolled.iter().take(2) {
+        status_ok = false;
+        notes.push(format!("partial: {u}"));
+    }
     if !opaque.is_empty() {
         status_ok = false;
         notes.push(format!("partial: calls {} on the data, which the log cannot see into (their recorded results are used)", opaque.join(", ")));

@@ -72,6 +72,11 @@ pub fn merge(texts: &[FnText]) -> Option<FnText> {
                 out.guesses.push(x.clone());
             }
         }
+        for x in &t.unrolled {
+            if !out.unrolled.contains(x) {
+                out.unrolled.push(x.clone());
+            }
+        }
         out.nstmts = out.nstmts.max(t.nstmts);
     }
     Some(out)

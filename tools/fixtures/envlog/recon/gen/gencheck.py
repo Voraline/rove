@@ -84,6 +84,13 @@ SPEC.update({
     "substitute": (1, S('"abc"', '"\\0\\255\\128 hello"', '""', 'string.rep("q", 50)'))}},
 })
 
+# G3 (1 Jan): the base64 bit helpers (gsub callbacks, so the original's code is written out here).
+_B8 = 'function(c) local r, b = "", string.byte(c) for i = 8, 1, -1 do r = r .. (b % 2 ^ i - b % 2 ^ (i - 1) > 0 and "1" or "0") end return r end'
+_B6 = 'function(x) if x == "=" then return "" end local r, f = "", (ALPHA:find(x, 1, true) - 1) for i = 6, 1, -1 do r = r .. (f % 2 ^ i - f % 2 ^ (i - 1) > 0 and "1" or "0") end return r end'
+SPEC.update({
+ "r07-custom-b64": {"fns": {"bits8": (1, _B8, S('"A"', '"\\0"', '"\\255"', '"z"')), "bits6": (1, _B6, S('"a"', '"="', '"-"', '"Z"', '"9"'))}},
+})
+
 _D = "function(t) local o = {} for i = 1, #t do o[i] = string.char(bit32.bxor(t[i], (90 + i - 1) % 256)) end return table.concat(o) end"
 for _n, _e in list(SPEC.items()):
     _e["fns"]["D"] = (1, _D, S("{1, 2, 3}", "{}", "{200, 100, 50, 25, 12, 6, 3, 1, 0}"))
@@ -134,6 +141,7 @@ def ref_program(spec, src, randoms, calls):
     if randoms is not None:
         pre = "local __rv = {%s}; local __ri = 0; local __mr = math.random\nmath = setmetatable({random = function(...) __ri += 1; if __rv[__ri] ~= nil then return __rv[__ri] end return __mr(...) end}, {__index = math})\n" % ",".join(map(str, randoms))
     pre += "setclipboard = function() end\n"
+    pre += "game = game or {PlaceId = 0}; request = request or function() return {} end; writefile = writefile or function() end\n"
     body = src.replace("\r", "")
     return pre + SER + body + "\n" + calls
 

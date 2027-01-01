@@ -159,6 +159,10 @@ pub struct FnText {
     pub guesses: Vec<String>,
     /// The one-way branches as written (their assert lines), for `join`.
     pub guards: Vec<GuardLine>,
+    /// Loops to a bound from the data that the text cannot extend: a VM numeric for written out
+    /// iteration by iteration (not rolled), or one reading a value recorded per iteration. The
+    /// text holds only for inputs of the recorded sizes (partial).
+    pub unrolled: Vec<String>,
 }
 
 /// A one-way branch's assert in a function's text.
@@ -198,6 +202,7 @@ struct Em<'a> {
     states: Vec<u32>,
     loops: Vec<(u32, String)>,
     guesses: Vec<String>,
+    per_iter: Vec<String>,
     depth: usize,
     nstmts: usize,
     /// Params used (anywhere) other than as a carry init.
@@ -225,6 +230,7 @@ pub fn emit_fn(g: &Graph, lf: &Lifted, rl: &Rolled, nm: &mut Names, name: &str, 
         states: Vec::new(),
         loops: Vec::new(),
         guesses: Vec::new(),
+        per_iter: Vec::new(),
         depth: 1,
         nstmts: 0,
         hints,
@@ -258,6 +264,7 @@ pub fn emit_fn(g: &Graph, lf: &Lifted, rl: &Rolled, nm: &mut Names, name: &str, 
         nstmts: em.nstmts,
         loops: em.loops,
         guesses: em.guesses,
+        unrolled: unrolled_loops(g, lf, rl).into_iter().chain(em.per_iter).collect(),
         // (one line on: the header)
         guards: em.guards.into_iter().map(|mut x| {
             x.line += 1;
@@ -864,7 +871,19 @@ impl<'a> Em<'a> {
             let var = if used { self.nm.fresh(hint.as_deref().unwrap_or("i")) } else { "_".to_string() };
             self.lidx.insert(l, (var.clone(), a, b));
             let last = a + b * (li.c as f64 - 1.0);
-            let end = self.trip_bound(a, b, li.c, li.s0).unwrap_or_else(|| num_text(last));
+            let bound = self.trip_bound(a, b, li.c, li.s0);
+            // A bound from the data with values recorded one per iteration (a K table): a longer
+            // input reads past the table, a shorter one is not what was checked.
+            if let Some(e) = &bound {
+                let per_iter = self.rl.gen.iter().enumerate().any(|(t, ops)| !self.rl.dead[t] && ops.iter().any(|g| matches!(g, Gx::Seq { l: x, q, .. } if *x == l && *q >= li.c)));
+                if per_iter {
+                    let u = format!("the loop to {e} uses a value per iteration taken from the recorded run (a K table), so it holds only for inputs of the recorded sizes");
+                    if !self.per_iter.contains(&u) {
+                        self.per_iter.push(u);
+                    }
+                }
+            }
+            let end = bound.unwrap_or_else(|| num_text(last));
             header = if b == 1.0 { format!("for {var} = {}, {end} do", num_text(a)) } else { format!("for {var} = {}, {end}, {} do", num_text(a), num_text(b)) };
         }
         self.loops.push((li.c, header.clone()));
@@ -1020,6 +1039,36 @@ impl<'a> Em<'a> {
         }
         None
     }
+}
+
+/// The VM's numeric for loops in the function's frame that ran the same number of times (1+) in each run, to
+/// a limit that is not a constant (`#data`, a parameter), with the function's statements in their
+/// body, and that no rolled loop covers (one with the same trip count whose template lies in the
+/// body): ecbEncrypt's `for i = 1, #data, 16` over a recorded two-block input, written out twice.
+fn unrolled_loops(g: &Graph, lf: &Lifted, rl: &Rolled) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(loops) = g.forn.get(&lf.frame) else { return out };
+    for (p0, end, runs) in loops {
+        let Some(&(_, trip)) = runs.first() else { continue };
+        if trip < 1 || runs.iter().any(|r| r.1 != trip) || runs.iter().all(|r| r.0 == NONE || g.node(r.0).kind == K::Lit) {
+            continue;
+        }
+        let inside = |pc: u32| *p0 < pc && pc < *end;
+        let body = lf.stmts.iter().filter(|st| st.frame == lf.frame && inside(st.pc)).count();
+        if body < 2 * trip as usize || body < 2 {
+            continue;
+        }
+        let rolled = rl.loops.iter().any(|li| li.c == trip && lf.stmts.get(li.s0 as usize).is_some_and(|st| st.frame == lf.frame && inside(st.pc)));
+        if !rolled {
+            let line = g.proto_of_frame(lf.frame).map(|p| p.lines.get(*p0 as usize).map(|l| *l as i64).unwrap_or(p.line as i64)).unwrap_or(0);
+            out.push(if trip == 1 {
+                format!("a loop of the function (at L{line}) to a bound from the data ran once in every recorded call; its body is written out once, not as a loop: the reconstruction holds only for inputs of that size")
+            } else {
+                format!("a loop of the function (at L{line}) ran {trip} times to a bound from the data and is written out {trip} times, not as a loop: the reconstruction holds only for inputs of that size")
+            });
+        }
+    }
+    out
 }
 
 impl Em<'_> {

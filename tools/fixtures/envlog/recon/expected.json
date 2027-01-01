@@ -273,7 +273,14 @@
             "expandKey"
         ],
         "pvmify_verified_fns": [],
-        "pmedium_verified_fns": []
+        "pmedium_verified_fns": [],
+        "partial_fns_note": "ecbEncrypt over a recorded two-block input is written out per block in plain/1l: partial (its loop over #data is not rolled)",
+        "plain_partial_fns": [
+            "ecbEncrypt"
+        ],
+        "1l_partial_fns": [
+            "ecbEncrypt"
+        ]
     },
     "r09-branch-trap": {
         "variants": [
