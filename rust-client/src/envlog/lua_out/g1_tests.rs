@@ -38,7 +38,8 @@ fn a_c_method_read_off_a_signal_is_written_as_its_member() {
     let t = &out.text;
     assert!(t.contains("iscclosure(game.ChildAdded.Connect)"), "{t}");
     assert!(t.contains("iscclosure(Enum.Axis.Z.IsA)"), "{t}");
-    assert!(!t.contains("C function"), "{t}");
+    // Only the read's own comment line may still say what it got.
+    assert!(!t.lines().any(|l| !l.starts_with("--") && l.contains("C function")), "{t}");
 }
 
 /// E2 #22: a constructor known only by its bare name is named by the type
