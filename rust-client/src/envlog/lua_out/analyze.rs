@@ -40,6 +40,10 @@ pub struct Analysis {
     pub owner: HashMap<usize, Vec<usize>>,
     /// Func vid -> the group whose body is that function's runs.
     pub func_group: HashMap<Vid, usize>,
+    /// The input enum items (Enum.KeyCode.X, Enum.UserInputType.X) the log
+    /// holds, in first-seen order, when the env logger simulated input: the
+    /// keys its simulated input learned to press (see `input_keys`).
+    pub input_keys: Vec<String>,
     /// Groups whose body opens at a Connect (the engine runs them: their
     /// body must be the function that Connect hands over).
     pub connect_owned: HashSet<usize>,
@@ -210,6 +214,37 @@ fn offers(k: &EventKind, f: Vid) -> bool {
         }
     }
     fs.iter().any(|v| func_vid(v) == Some(f))
+}
+
+/// The input enum items the log holds (what the env logger's simulated
+/// input presses: `note_input_enums` in the flush), first-seen order, at
+/// most 32.
+fn input_keys(log: &EnvLog) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |p: &str, out: &mut Vec<String>| {
+        let ok = p.strip_prefix("Enum.KeyCode.").or_else(|| p.strip_prefix("Enum.UserInputType.")).is_some_and(|n| !n.is_empty() && !n.contains('.') && super::literal::is_ident(n));
+        if ok && out.len() < 32 && !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    };
+    let mut vals = Vec::new();
+    for e in &log.events {
+        if let EventKind::ImportRead { path, .. } = &e.kind {
+            if path.len() == 3 && path[0] == "Enum" {
+                add(&path.join("."), &mut out);
+            }
+        }
+        vals.clear();
+        event_values(&e.kind, &mut vals);
+        for v in vals.iter() {
+            walk_value(v, &mut |x| {
+                if let Value::Enum { path } = x {
+                    add(path, &mut out);
+                }
+            });
+        }
+    }
+    out
 }
 
 fn walk_value<'a>(v: &'a Value, f: &mut impl FnMut(&'a Value)) {
@@ -412,6 +447,9 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         }
     }
     hook_runs_seen(log, &mut a.hook_ran);
+    if !a.simulated.is_empty() {
+        a.input_keys = input_keys(log);
+    }
     for (i, e) in events.iter().enumerate() {
         a.thread_events.entry(e.tid).or_default().push(i);
         // A C method read off an object (an instance, signal, enum,

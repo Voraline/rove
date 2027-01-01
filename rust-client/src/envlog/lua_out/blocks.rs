@@ -3024,6 +3024,16 @@ impl<'a> Renderer<'a> {
 
     /// The whole head: top-level items, then any group nobody rendered.
     pub fn render_head(&mut self) {
+        // The env logger simulated input: the keys it pressed, read up
+        // front, so the replay's sandbox (which learns the keys to press
+        // from what the script reads) presses the same ones; where the log
+        // read them is often only a comment on replay (owner's OB test: no P
+        // pressed, OB_25 lost).
+        if !self.an.input_keys.is_empty() {
+            let seq = self.log.events.first().map_or(0, |e| e.seq);
+            let list = self.an.input_keys.iter().map(|p| p.split('.').enumerate().map(|(i, s)| if i == 0 { s.to_string() } else { member(s) }).collect::<String>()).collect::<Vec<_>>().join(", ");
+            self.emit(Stmt { seq, code: format!("local _ = {{{list}}}"), comment: "the input the env logger simulated reads these keys; replaying reads them up front, so the sandbox's simulated input presses the same keys".into(), simple: false, bodies: vec![] });
+        }
         let top = self.an.top.clone();
         for item in top {
             match item {

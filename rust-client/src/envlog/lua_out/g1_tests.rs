@@ -458,3 +458,32 @@ fn a_hooked_game_function_and_its_call_are_one_stub() {
     assert!(t.contains("hookfunction(x, function("), "{t}");
     assert!(t.lines().any(|l| l.starts_with("x()")), "{t}");
 }
+
+/// Owner's OB test (OB_25) / qa20: when the env logger simulated input, the
+/// keys it pressed (every input enum item the log holds, as its simulator
+/// learned them) are read at the top of the .lua, so the replay's sandbox
+/// presses the same keys (the read of `Enum.KeyCode.P` was only a comment);
+/// a log without simulated input gets no such line.
+#[test]
+fn simulated_input_keys_are_read_up_front() {
+    let mk = |sim: bool| {
+        let mut b = B::new("keys2.lua");
+        let h = func(30, None, 3, &[]);
+        let sig = Value::Userdata { vid: 10, ty: "RBXScriptSignal".into() };
+        b.ev(1, 2, EventKind::Connect { signal: sig, how: ConnectHow::Connect, func: h.clone(), conn: Value::Conn { vid: 12 } });
+        b.thread(2, 1, SpawnHow::Callback, h.clone());
+        if sim {
+            b.log.threads.last_mut().unwrap().simulated = Some("UserInputService.InputBegan(...)".into());
+        }
+        let kc = Value::Userdata { vid: 2994, ty: "Enum".into() };
+        let e = b.ev(2, 3, EventKind::Index { target: kc, key: "P".into(), value: Value::Enum { path: "Enum.KeyCode.P".into() } });
+        e.caller.closure = Some(30);
+        let e = b.ev(2, 3, call(builtin("print"), None, vec![s("x")], None));
+        e.caller.closure = Some(30);
+        render_ok(&b.log).text
+    };
+    let t = mk(true);
+    assert!(t.contains("local _ = {Enum.KeyCode.P}"), "{t}");
+    let t = mk(false);
+    assert!(!t.contains("local _ = {Enum"), "{t}");
+}
