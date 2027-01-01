@@ -498,12 +498,6 @@ impl LiveReader {
             st = self.live.cv.wait_timeout(st, std::time::Duration::from_millis(100)).unwrap().0;
         }
     }
-
-    /// The final position now (without waiting), and whether the writer is done.
-    pub(crate) fn safe(&self) -> (u64, bool) {
-        let st = self.live.st.lock().unwrap();
-        (st.safe, st.ended)
-    }
 }
 
 /// The engine's chunk callback (on the Lua thread: takes the buffer, sends it, hands back an

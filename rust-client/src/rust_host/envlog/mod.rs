@@ -584,6 +584,11 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+    if recon::wanted(&run.opts.mode, &recon_mode, source.len()).is_some() {
+        // (recon::start below drops a job that did not stop in time: its log ends now)
+        recon::job_drop();
+        end_orphans(None);
+    }
     if let Some(mult) = recon::wanted(&run.opts.mode, &recon_mode, source.len()) {
         let names: HashMap<usize, String> = run.names.iter().map(|(k, v)| (*k, v.name.clone())).collect();
         let sm = run.secrets.clone();
@@ -1229,9 +1234,11 @@ fn recon_push(run: &str) -> Json {
 /// the run's "ended" goes out.
 pub(crate) fn poll_recon() {
     let Some((run, _p, finished)) = recon::job_state() else {
+        end_orphans(None);
         RECON_POLL.store(false, std::sync::atomic::Ordering::Release);
         return;
     };
+    end_orphans(Some(&run));
     let waiting = FINISHED.with(|f| f.borrow().iter().any(|x| x.log.run == run && x.rebuilding.is_some()));
     if !finished {
         let due = RECON_PUSHED.with(|t| t.get().is_none_or(|t| t.elapsed() >= Duration::from_millis(250)));
@@ -1250,11 +1257,12 @@ pub(crate) fn poll_recon() {
         }
         return;
     }
+    // (its progress before the job goes: the last push says how many windows it rebuilt)
+    let mut done = recon_push(&run);
     let Some((algs, note, report, hint)) = recon::job_take(&run) else { return };
     // (the rebuild's memory is free now: its pages go back before the log is written, which
     // needs a few hundred MB for a moment)
     crate::memory_maintenance::collect_this_thread();
-    let mut done = recon_push(&run);
     done["stage"] = json!("done");
     done["verified"] = json!(algs.iter().filter(|a| a.status == "verified").count());
     done["partial"] = json!(algs.iter().filter(|a| a.status != "verified").count());
@@ -1281,6 +1289,31 @@ pub(crate) fn poll_recon() {
     RECON_POLL.store(false, std::sync::atomic::Ordering::Release);
     push(done);
     if let Some(e) = ended {
+        push(e);
+    }
+}
+
+/// A finished log still waiting for a deep reconstruction that is gone (a later run of this VM
+/// replaced it before it stopped): it ends now with what it has, so its "ended" is not lost.
+fn end_orphans(job_run: Option<&str>) {
+    let mut ended: Vec<Json> = Vec::new();
+    FINISHED.with(|f| {
+        for x in f.borrow_mut().iter_mut().filter(|x| x.rebuilding.is_some() && job_run != Some(x.log.run.as_str())) {
+            if let Some(c) = x.log.crypto.as_mut() {
+                c.recon_note.get_or_insert_with(|| "the deep reconstruction was stopped before it finished (a new run started)".into());
+            }
+            x.lua = None;
+            x.lua_plain = None;
+            x.json = None;
+            if let Some(sp) = x.spill.as_mut() {
+                if let Err(e) = finish_spill(sp, &x.log, x.total) {
+                    eprintln!("envlog: spill of {} not finished: {e}", x.log.run);
+                }
+            }
+            ended.extend(x.rebuilding.take());
+        }
+    });
+    for e in ended {
         push(e);
     }
 }

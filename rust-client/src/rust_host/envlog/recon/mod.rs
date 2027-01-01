@@ -418,6 +418,12 @@ pub(crate) fn job_cancel(run: &str) {
     });
 }
 
+/// Drops the deep reconstruction on this thread, if any (it was cancelled; its thread stops at
+/// its next check).
+pub(crate) fn job_drop() {
+    JOB.with(|j| *j.borrow_mut() = None);
+}
+
 /// A deep reconstruction is going on this thread (for the run that just ended or still runs).
 pub(crate) fn job_pending(run: &str) -> bool {
     JOB.with(|j| j.borrow().as_ref().is_some_and(|x| x.run == run))
@@ -463,7 +469,12 @@ fn deep_thread(mut rd: spill::LiveReader, fin_rx: std::sync::mpsc::Receiver<Fina
         let got = reconstruct(g, secret);
         slow(&format!("deep window {built} ({} nodes)", g.nodes.len()), tw);
         for a in got {
-            match algs.iter_mut().find(|x| x.name == a.name) {
+            if std::env::var_os("ROVE_RECON_DEBUG").is_some() {
+                eprintln!("recon: deep window {built}: {} {} (key {:x}, {} of {} calls)", a.name, a.status, a.key, a.matched, a.calls);
+            }
+            // (the same function from another window: same name and same closure; two functions
+            // may share a name, as `fn_L3`, and one's verified block must not stand for the other)
+            match algs.iter_mut().find(|x| x.name == a.name && x.key == a.key) {
                 Some(x) => {
                     if x.status != "verified" && a.status == "verified" {
                         *x = a;
@@ -502,7 +513,7 @@ fn deep_thread(mut rd: spill::LiveReader, fin_rx: std::sync::mpsc::Receiver<Fina
             off = 0;
         }
         // The side's news (what the writer read up to now covers this frame).
-        {
+        let (safe, ended) = {
             let st = rd.live.st.lock().unwrap();
             let sd = &st.side;
             if dict_at < sd.dict.len() {
@@ -532,9 +543,11 @@ fn deep_thread(mut rd: spill::LiveReader, fin_rx: std::sync::mpsc::Receiver<Fina
                 rolled_root[r] = true;
             }
             rolled_at = sd.rolled.len();
-        }
+            // (read with the regions taken back, in the same lock: a frame published between the
+            // two would make its records final before its RCUT was seen, and they would be fed)
+            (st.safe, st.ended)
+        };
         let (start, w) = cur.as_ref().unwrap();
-        let (safe, ended) = rd.safe();
         let end = w.len();
         // Final records of this frame: up to `safe` (the newest region may still be taken back).
         let limit = if ended { end } else { (safe.saturating_sub(*start) as usize).min(end) };
@@ -639,8 +652,17 @@ fn deep_thread(mut rd: spill::LiveReader, fin_rx: std::sync::mpsc::Receiver<Fina
     if dbg {
         eprintln!("recon: deep {} ms after the run's end ({} ms in all): {built} window(s) rebuilt of {nwin}, {late_windows} late", t_end.elapsed().as_millis(), t_start.elapsed().as_millis());
     }
-    // Verified first, then in the order found.
-    algs.sort_by_key(|a| if a.status == "verified" { 0 } else { 1 });
+    // Verified and named first, then named, then verified, then in the order found. envdeep2:
+    // with every window rebuilt, a VM's many small functions (each its own closure, all `fn_L1`)
+    // come out verified ("reproduces 7 from fn_L1(a1, a2)") and pushed a named algorithm, partial,
+    // out of the six shown.
+    let named = |a: &ReconAlg| a.structure.iter().any(|x| !x.starts_with("no known algorithm") && !x.starts_with("loop:") && !x.starts_with("state:"));
+    algs.sort_by_key(|a| match (a.status == "verified", named(a)) {
+        (true, true) => 0,
+        (false, true) => 1,
+        (true, false) => 2,
+        (false, false) => 3,
+    });
     algs.truncate(MAX_ALGS);
     job.set(|p| {
         p.stage = "done";
@@ -1243,7 +1265,9 @@ pub(crate) fn reconstruct(g: &Graph, secret: &dyn Fn(&[u8]) -> bool) -> Vec<Reco
             }
         }
         match rb {
-            Some((a, helpers)) => {
+            Some((mut a, helpers)) => {
+                // (the closure: a VM's functions share one proto, each is a closure of its own)
+                a.key = g.frames.get(frames[0] as usize).map_or(0, |f| g.obj_ptr(f.closure).map_or(f.proto as u64 + 1, |p| p));
                 // Partial: its helpers, verified on their own, come next (TEA inside a padding wrapper).
                 if a.status != "verified" {
                     for (hc, hf, score) in helpers {
@@ -2108,7 +2132,7 @@ fn rebuild(g: &Graph, ix: &Index, closure: u32, frames: &[u32], secret: &dyn Fn(
     }
     let ops: u64 = lifted.iter().map(|l| l.ops as u64).sum::<u64>() + hlist.iter().map(|h| h.lf.ops as u64).sum::<u64>();
     let hout: Vec<(u32, Vec<u32>, u32)> = hlist.iter().rev().map(|h| (h.closure, h.frames.clone(), h.lf.score)).collect();
-    Some((ReconAlg { name: root_fn, status: if status_ok { "verified".into() } else { "partial".into() }, detail, structure, notes, code, ops, calls: ncalls, matched }, hout))
+    Some((ReconAlg { name: root_fn, status: if status_ok { "verified".into() } else { "partial".into() }, detail, structure, notes, code, ops, calls: ncalls, matched, key: 0 }, hout))
 }
 
 fn is_secret(g: &Graph, v: Val, secret: &dyn Fn(&[u8]) -> bool) -> bool {

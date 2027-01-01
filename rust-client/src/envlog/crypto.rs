@@ -318,6 +318,11 @@ pub struct ReconAlg {
     pub ops: u64,
     pub calls: u32,
     pub matched: u32,
+    /// envdeep2: which function it is (its root closure's address, else its proto plus one; 0
+    /// unknown): a deep trace merges its windows' results per function, and names like `fn_L3`
+    /// are not unique.
+    #[serde(skip)]
+    pub key: u64,
 }
 
 /// The constants of one proto (code-order numbers, long strings).
