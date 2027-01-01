@@ -21,7 +21,20 @@ pub(crate) struct Conv<'a> {
     pub snaps: std::collections::HashMap<usize, Snap>,
     /// setmetatable's first argument: shown without the metatable the call sets.
     pub strip_mt: Option<usize>,
+    /// A deeper table limit for this record's values (remote arguments: the
+    /// payload is what users read the log for). 0 = the run's cap. The node
+    /// budgets (per value, per event) still bound the size.
+    pub depth_max: usize,
+    /// Parents and names as they were before the script changed them in
+    /// this flush (`super::HierNote`, in time order), and the index of the
+    /// record being converted: a path is the one at that record's time,
+    /// not the one at the end of the frame. `at` = usize::MAX: now.
+    pub hier: std::collections::HashMap<String, Vec<super::HierNote>>,
+    pub at: usize,
 }
+
+/// Table depth kept for RemoteEvent / RemoteFunction arguments.
+pub(crate) const REMOTE_ARG_DEPTH: usize = 8;
 
 /// A table's entries and metatable when a call was made (`snap_table`).
 pub(crate) struct Snap {
@@ -39,7 +52,7 @@ struct TabState {
 
 impl<'a> Conv<'a> {
     pub fn new(lua: &'a Lua, world: Option<&'a World>, run: &Run) -> Self {
-        Self { lua, world, nodes: run.builder.caps().nodes_per_event, seen: HashSet::new(), redacted: None, snaps: Default::default(), strip_mt: None }
+        Self { lua, world, nodes: run.builder.caps().nodes_per_event, seen: HashSet::new(), redacted: None, snaps: Default::default(), strip_mt: None, depth_max: 0, hier: Default::default(), at: usize::MAX }
     }
 
     pub fn reset(&mut self, run: &Run) {
@@ -392,7 +405,26 @@ impl<'a> Conv<'a> {
             return model::Value::Instance { iref: format!("iref:{id}"), class: "Instance".into(), name: String::new(), path: vec![], in_datamodel: false, created_by_run: false };
         };
         let class = world.nodes.class_name(id).unwrap_or("Instance").to_owned();
-        let name = world.nodes.header_name(id).map(|n| n.into_owned()).unwrap_or_default();
+        // The first change after this record (if any) says what it was then.
+        let then = |node: &str| -> Option<&super::HierNote> {
+            if self.at == usize::MAX || self.hier.is_empty() {
+                return None;
+            }
+            self.hier.get(node)?.iter().find(|h| h.at > self.at)
+        };
+        let name_of = |node: &str| -> String {
+            match then(node) {
+                Some(h) => h.name.clone(),
+                None => world.nodes.header_name(node).map(|n| n.into_owned()).unwrap_or_default(),
+            }
+        };
+        let parent_of = |node: &str| -> Option<String> {
+            match then(node) {
+                Some(h) => h.parent.clone(),
+                None => world.nodes.parent_str(node).flatten().map(|p| p.into_owned()),
+            }
+        };
+        let name = name_of(id);
         let mut path = Vec::new();
         let local_player = super::super::services::live_local_player(world).map(str::to_owned);
         let mut current = Some(id.to_owned());
@@ -408,14 +440,14 @@ impl<'a> Conv<'a> {
                 in_datamodel = true;
                 break;
             }
-            let parent = world.nodes.parent_str(&at).flatten().map(|p| p.into_owned());
+            let parent = parent_of(&at);
             let parent_is_game = parent.as_deref().and_then(|p| world.nodes.class_name(p)) == Some("DataModel");
             // The local player is `Players.LocalPlayer` (in the .lua too:
             // the account's name is not part of what the script did).
             let seg_name = if local_player.as_deref() == Some(at.as_str()) && class_at == "Player" {
                 "LocalPlayer".to_owned()
             } else {
-                world.nodes.header_name(&at).map(|n| n.into_owned()).unwrap_or_default()
+                name_of(&at)
             };
             path.push(PathSeg {
                 name: seg_name,

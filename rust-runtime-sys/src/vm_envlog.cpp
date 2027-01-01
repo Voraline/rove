@@ -2305,6 +2305,14 @@ extern "C" void rove_envlog_markpins(global_State* g, void (*mark)(global_State*
     }
 }
 
+// How many records the current flush window holds: the host notes a hierarchy
+// change against it (the log's paths are as they were at each record).
+extern "C" size_t rove_envlog_nrecs(lua_State* L)
+{
+    RoveEnvlog* E = L->global->rovepins;
+    return E ? E->recs.size() : 0;
+}
+
 // Test seam: bytes the VM has allocated (H18: the hook allocates nothing).
 extern "C" size_t rove_envlog_totalbytes(lua_State* L)
 {

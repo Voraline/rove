@@ -111,6 +111,41 @@ fn unused_results_are_not_nothing_and_all_results_show() {
     assert!(lua.contains("function_L3(5) -- L6 script function (line 3) (results not used)"), "{lua}");
 }
 
+/// #23: an instance's path in an event is where it was then, not after a later Destroy or
+/// rename in the same frame.
+#[test]
+fn instance_paths_are_the_paths_at_the_time() {
+    let src = "local f = Instance.new('Folder')\n\
+        f.Name = 'QAFolder'\n\
+        f.Parent = workspace\n\
+        local p = Instance.new('Part', f)\n\
+        p.Name = 'P1'\n\
+        p:GetFullName()\n\
+        f:Destroy()\n\
+        print('after')\n";
+    let (log, _lua) = run(src, json!({}), 3, 0);
+    let names = |v: &Value| match v {
+        Value::Instance { path, in_datamodel, .. } => Some((path.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("."), *in_datamodel)),
+        _ => None,
+    };
+    let get_full = log.events.iter().find_map(|e| match &e.kind {
+        EventKind::Call { callee: Callee::Method { method, .. }, self_: Some(me), .. } if method == "GetFullName" => names(me),
+        _ => None,
+    });
+    assert_eq!(get_full, Some(("Workspace.QAFolder.P1".to_owned(), true)), "{}", dump(&log));
+    let destroyed = log.events.iter().find_map(|e| match &e.kind {
+        EventKind::Call { callee: Callee::Method { method, .. }, self_: Some(me), .. } if method == "Destroy" => names(me),
+        _ => None,
+    });
+    assert_eq!(destroyed, Some(("Workspace.QAFolder".to_owned(), true)), "{}", dump(&log));
+    // Before the rename it was still "Part".
+    let made = log.events.iter().find_map(|e| match &e.kind {
+        EventKind::Call { ret: Some(r), args, .. } if args.len() == 2 && matches!(r.first(), Some(Value::Instance { class, .. }) if class == "Part") => r.first().and_then(names),
+        _ => None,
+    });
+    assert_eq!(made, Some(("Workspace.QAFolder.Part".to_owned(), true)), "{}", dump(&log));
+}
+
 /// #26: a real request that got no answer says so (no "reply 0 B"); one the sandbox's
 /// public-only guard refused says it was never sent.
 #[test]

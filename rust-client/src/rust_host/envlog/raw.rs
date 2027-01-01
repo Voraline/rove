@@ -128,6 +128,7 @@ unsafe extern "C-unwind" {
     /// at idx (or the metamethod `name` of the object at idx), or null.
     pub fn rove_vm_hook_copy(state: *mut lua_State, idx: c_int, name: *const std::ffi::c_char) -> *const c_void;
     pub fn rove_envlog_totalbytes(state: *mut lua_State) -> usize;
+    pub fn rove_envlog_nrecs(state: *mut lua_State) -> usize;
     pub fn rove_envlog_fold_fn(state: *mut lua_State, idx: c_int, cls: c_int);
     pub fn rove_envlog_setmt_fn(state: *mut lua_State, idx: c_int);
     pub fn rove_envlog_fold_config(state: *mut lua_State, after: u32, min_str: u32);

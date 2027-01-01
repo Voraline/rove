@@ -262,6 +262,10 @@ pub(crate) struct Run {
     pub workspace: Option<super::source_helpers::WorkspaceOverlay>,
     /// Simulated input after idle (sandbox).
     pub sim: simulate::SimState,
+    /// Parents / names before the script changed them since the last flush
+    /// (`note_hierarchy`), and how many were noted this flush.
+    pub hier: HashMap<String, Vec<HierNote>>,
+    pub hier_notes: usize,
 }
 
 /// A name-map entry.
@@ -269,6 +273,38 @@ pub(crate) struct Run {
 pub(crate) struct Name {
     pub name: String,
     pub executor: bool,
+}
+
+/// An instance's parent and name just before the script changed one of them
+/// (`note_hierarchy`), `at` = how many records the VM held then.
+#[derive(Clone, Debug)]
+pub(crate) struct HierNote {
+    pub at: usize,
+    pub parent: Option<String>,
+    pub name: String,
+}
+
+/// Before a script's Parent / Name write or a Destroy's unparenting: what the
+/// instance's parent and name were, so the log shows each event's path as it
+/// was then (flush runs once a frame, after the change). Only while a run is
+/// active; bounded per flush.
+pub(crate) fn note_hierarchy(lua: &Lua, world: &super::world::World, id: &str) {
+    if !ACTIVE.with(|a| a.get()) {
+        return;
+    }
+    let vm = vm_key(lua);
+    RUN.with(|r| {
+        let Ok(mut r) = r.try_borrow_mut() else { return };
+        let Some(run) = r.as_mut().filter(|run| run.vm == vm) else { return };
+        if run.hier_notes >= 50_000 {
+            return;
+        }
+        let at = unsafe { raw::rove_envlog_nrecs(lua.current_state_ptr()) };
+        run.hier_notes += 1;
+        let parent = world.nodes.parent_str(id).flatten().map(|p| p.into_owned());
+        let name = world.nodes.header_name(id).map(|n| n.into_owned()).unwrap_or_default();
+        run.hier.entry(id.to_owned()).or_default().push(HierNote { at, parent, name });
+    });
 }
 
 /// The VM's identity: its callback table (one per VM, shared by its threads).
@@ -521,6 +557,8 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
         hidden_frames: HashSet::new(),
         workspace: None,
         sim: simulate::SimState::default(),
+        hier: HashMap::new(),
+        hier_notes: 0,
     };
     run.flush.source = Some(source.to_owned());
     run.flush.literal_text = crate::envlog::insights::revealed::source_literals(source).join("\0");

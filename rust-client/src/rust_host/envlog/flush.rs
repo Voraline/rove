@@ -320,6 +320,9 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
         let _ = lua.exec_raw::<()>((), |state| raw::rove_envlog_drain(state, &mut drain));
     }
     let annotations = ANNOTATIONS.with(|a| a.try_borrow_mut().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default());
+    // Hierarchy notes since the last flush index this flush's records.
+    let hier = std::mem::take(&mut run.hier);
+    run.hier_notes = 0;
     if drain.nrecs == 0 && annotations.is_empty() {
         return;
     }
@@ -390,6 +393,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     let world_guard = world_rc.as_ref().and_then(|w| w.try_borrow().ok());
     let world = world_guard.as_deref();
     let mut conv = Conv::new(lua, world, run);
+    conv.hier = hier;
     let mut by_token: HashMap<u32, Vec<Annotation>> = HashMap::new();
     let mut token_tid: HashMap<u32, u32> = HashMap::new();
     for (token, tid, a) in annotations {
@@ -465,6 +469,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
         let n = r.nvals as usize;
         conv.reset(run);
         conv.redacted = None;
+        conv.at = index;
         let order = run.flush.order + index as u64 + 1;
         let fold = if r.op == raw::REC_CALL { r.extra } else { 0 };
         let new_pending = |kind: PendKind| PendingEv { order, token: r.token, tid: r.tid, caller: caller.clone(), site, t_us: r.t_us, kind, api: None, flags: Vec::new(), notes: Vec::new(), loads: Vec::new(), redacted: false, light: false, light_args: false, fold };
@@ -881,6 +886,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
             _ => {}
         }
     }
+    conv.at = usize::MAX;
     run.flush.order += recs.len() as u64 + 1;
     // Annotations for a call still waiting (a request that yields until the
     // reply) land on it now; the rest had no call to land on (a sink

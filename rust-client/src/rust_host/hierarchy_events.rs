@@ -181,6 +181,9 @@ fn subtree_of(world: &World, id: &str, post: bool) -> Vec<String> {
 /// may have connected, and gets the later ones. An instance with no parent
 /// is only locked.
 pub(super) fn unparent_destroyed(lua: &Lua, ctx: &WorldRef, id: &str, step: &dyn Fn()) -> mlua::Result<()> {
+    if let Ok(world) = ctx.try_borrow() {
+        super::envlog::note_hierarchy(lua, &world, id);
+    }
     let old = ctx.borrow().nodes.parent(id).flatten();
     let Some(old) = old else {
         ctx.borrow_mut().nodes.destroy_by_script(id);
