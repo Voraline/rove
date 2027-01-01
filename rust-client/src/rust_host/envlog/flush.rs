@@ -1191,6 +1191,18 @@ fn apply_annotation(run: &Run, p: &mut PendingEv, a: Annotation) {
                 *resp_sha256 = Some(sha);
             }
         }
+        Annotation::HttpFailed { refused, error } => {
+            if let Some(ApiDetail::Http { sent, .. }) = &mut p.api {
+                if refused {
+                    *sent = false;
+                }
+            }
+            p.notes.push(if refused {
+                format!("refused by the sandbox before sending (it reaches public addresses only; the script saw {error})")
+            } else {
+                format!("no answer ({error})")
+            });
+        }
         Annotation::Load { chunk, origin, size, sha256, ok, error } => {
             p.loads.push(EventKind::Load { chunk, origin, size, sha256, ok, error });
         }

@@ -204,6 +204,9 @@ pub(crate) enum Annotation {
     Api(ApiDetail),
     /// Response facts of an HTTP call (async: from the network pump).
     HttpResult { status: Option<u16>, resp_headers: Vec<String>, resp_len: u64, resp_sha256: String },
+    /// A real request got no answer: `refused` = the sandbox's public-only
+    /// guard stopped it before anything was sent; else the HttpError name.
+    HttpFailed { refused: bool, error: String },
     /// A loaded chunk (loadstring, loadfile): its id, origin and size.
     Load { chunk: u32, origin: CodeOrigin, size: u64, sha256: String, ok: bool, error: Option<String> },
     Flag(Flag),
@@ -1447,6 +1450,17 @@ pub(crate) fn fake_result(id: u64) -> Option<Json> {
     Some(FAKE_JOBS.with(|j| j.borrow_mut().remove(&id)).unwrap_or_else(|| json!({"error":"sandbox job gone"})))
 }
 
+/// A real request's result that is a failure: (refused by the sandbox's public-only guard
+/// before anything was sent, what the script saw).
+pub(super) fn http_failure(result: &Json) -> Option<(bool, String)> {
+    let err = result.get("error").and_then(Json::as_str)?;
+    // network::keep_public's refusal (local, private, the runner's own address; redirects
+    // too): nothing left the machine.
+    let refused = err.contains("env log sandbox");
+    let error = result.get("HttpError").and_then(Json::as_str).map_or_else(|| "no answer".to_owned(), |e| format!("HttpError: {e}"));
+    Some((refused, error))
+}
+
 /// A real job's result came back (network pump): attribute it.
 pub(crate) fn network_result(id: u64, result: &Json) {
     if !ACTIVE.with(Cell::get) {
@@ -1471,6 +1485,14 @@ pub(crate) fn network_result(id: u64, result: &Json) {
         }
     }
     let Some((tid, token)) = job else { return };
+    if let Some((refused, error)) = http_failure(result) {
+        ANNOTATIONS.with(|a| {
+            if let Ok(mut a) = a.try_borrow_mut() {
+                a.push((token, tid, Annotation::HttpFailed { refused, error }));
+            }
+        });
+        return;
+    }
     let resp_headers = result.get("Headers").and_then(Json::as_object).map(|h| h.keys().cloned().collect()).unwrap_or_default();
     let status = result.get("StatusCode").and_then(Json::as_u64).map(|s| s as u16);
     ANNOTATIONS.with(|a| {

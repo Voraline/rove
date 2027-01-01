@@ -110,3 +110,24 @@ fn unused_results_are_not_nothing_and_all_results_show() {
     assert!(!f.contains("line -1"), "{f}");
     assert!(lua.contains("function_L3(5) -- L6 script function (line 3) (results not used)"), "{lua}");
 }
+
+/// #26: a real request that got no answer says so (no "reply 0 B"); one the sandbox's
+/// public-only guard refused says it was never sent.
+#[test]
+fn requests_without_an_answer_say_so() {
+    let refused = json!({"error": "http://127.0.0.1:8080/: Dns Failed: resolve dns name '127.0.0.1:8080': env log sandbox: local and private addresses can't be reached", "HttpError": "DnsResolve"});
+    assert_eq!(super::http_failure(&refused), Some((true, "HttpError: DnsResolve".to_owned())));
+    let failed = json!({"error": "http://x.invalid/: Connection Failed: Connect error", "HttpError": "ConnectFail"});
+    assert_eq!(super::http_failure(&failed), Some((false, "HttpError: ConnectFail".to_owned())));
+    assert_eq!(super::http_failure(&json!({"StatusCode": 200, "BodyBase64": ""})), None);
+    // End to end (tests skip the public-only guard): a port nobody listens on.
+    let (log, lua) = run(
+        "pcall(function() return game:HttpGet('http://127.0.0.1:9/x') end) print('after')",
+        json!({"allow_network": true}),
+        40,
+        20,
+    );
+    let line = lua.lines().find(|l| l.contains("http://127.0.0.1:9/x") && l.contains("GET")).unwrap_or_else(|| panic!("{lua}\n{}", dump(&log)));
+    assert!(line.contains("no answer (HttpError:"), "{line}");
+    assert!(!line.contains("reply 0 B"), "{line}");
+}
