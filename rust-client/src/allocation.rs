@@ -2092,6 +2092,12 @@ pub(crate) mod tests {
         let find = |key: &str| plain.iter().find(|(name, _)| name == key).map(|(_, v)| v.clone());
         assert_eq!((find("IsTeleportedIn"), find("PreviousUniverseId")), (Some(json!(false)), Some(json!(0))));
         assert_eq!(find("RawJoinData"), Some(json!("")));
+        // gamejoin never issues these; the 0.751 client builds them from a
+        // direct launch (no launchData, no gameJoinContext, no EventId).
+        // Empty strings here got Steal a Brainrot's 267 "teleport couldn't
+        // be verified" kick (1 Jan 2027).
+        assert_eq!(find("ClientJoinData"), Some(json!(r#"{"LaunchData":"","ReferredByPlayerId":0}"#)));
+        assert_eq!(find("GameJoinContext"), Some(json!("{}")));
     }
 
     #[test]
