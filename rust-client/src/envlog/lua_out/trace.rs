@@ -259,6 +259,8 @@ fn thousands(n: u64) -> String {
 /// The `===== crypto =====` section (without the `-- `).
 pub(crate) fn section(c: &CryptoLog) -> Vec<String> {
     let mut v = vec!["===== crypto =====".to_string()];
+    // envdeep: trace "deep"'s report first (what it traced, folded and rebuilt, in what time).
+    v.extend(c.recon_report.iter().cloned());
     v.push(format!(
         "Data trace ({} mode): {} of {} data calls kept in full above (each line's first calls, in order, with values); the rest are counted per line below.",
         c.trace,

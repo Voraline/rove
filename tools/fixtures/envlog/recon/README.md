@@ -28,3 +28,8 @@ payload in one call of several million ops (an adaptive bit decoder called ~150,
 XTEA run. Under one run-wide trace budget nothing after the loader was rebuilt; with per-call budgets the
 loader is cut alone (the log says so) and both ciphers are rebuilt and verified in all three forms.
 Baseline (crypto build efee5bda5): every variant prints the same outputs as its plain form.
+`<name>-PVmify.luau` / `<name>-PMedium.luau` (envdeep, 1 Jan): the plain scripts r00-r13 built by the open-source
+Prometheus obfuscator (MIT) with its `Vmify` and `Medium` presets: one interpreter VM around the whole script,
+every function a closure of it (the generic VM case; nothing in the lifter knows Prometheus). expected.json
+variants `pvmify` / `pmedium` hold what the reconstruction reaches on them (unit test with ROVE_RECON_MS=60000):
+16 of 26 name the plain form's algorithm and structure, 10 of the 20 whose plain form verifies verify.

@@ -291,6 +291,39 @@ fn extent(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>) -> Hash
     st
 }
 
+thread_local! {
+    /// envdeep vmflow (recon/mod.rs sets it for a second try of a root that came out partial on
+    /// branches): binding time from observation. A table that is not the call's input (not a
+    /// parameter, nor read out of one) and that nothing writes while the call runs holds no data
+    /// of it, even when passed to a call beside data; and `select("#", ...)` is a count of
+    /// arguments, not data. An interpreter's instruction and
+    /// constant tables, passed along with the values it works on, then stop making every
+    /// dispatch check look like a branch on the data.
+    static VMFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_vmflow(on: bool) {
+    VMFLOW.with(|v| v.set(on));
+}
+
+/// Static for the call lifted over nodes [first, last]: not written there (by its frames or any
+/// other), and not snapshotted again there (untraced code did not write it either).
+fn frozen(g: &Graph, ix: &Index, tid: u32, first: NodeId, last: NodeId) -> bool {
+    let w = ix.writes.get(&tid).is_some_and(|w| {
+        let i = w.partition_point(|&n| n < first);
+        i < w.len() && w[i] <= last
+    });
+    !w && g.snaps.get(&tid).is_none_or(|s| !s.iter().any(|(p, _)| *p > first && *p <= last))
+}
+
+fn select_count(g: &Graph, call: NodeId) -> bool {
+    let nd = g.node(call);
+    nd.kind == K::Call && nd.x == 1 && g.name(nd.s) == "select" && {
+        let a = g.node(g.arg(call, 1)).val;
+        a.tt == super::graph::T_STR && g.str_bytes(a.bits as u32).is_some_and(|b| b == b"#")
+    }
+}
+
 /// Lifts frame `root` (helpers: closure -> helper index; their calls stay calls).
 pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budget: usize) -> Option<Lifted> {
     let rf = &g.frames[root as usize];
@@ -335,6 +368,7 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
     let mut taint = vec![false; len];
     // Tables read out of data tables (rk[r]): tid -> the read that gave it.
     let mut derived: HashMap<u32, NodeId> = HashMap::new();
+    let vm = VMFLOW.with(|v| v.get());
     for _pass in 0..4 {
         if super::over() {
             return None;
@@ -372,7 +406,7 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
                         (cs, taint[idx(cs)])
                     } else if cnode != NONE && cnode >= first && cnode <= last {
                         // The call's own result: tainted when its arguments are.
-                        let ct = in_ext(cnode) && taint[idx(cnode)];
+                        let ct = in_ext(cnode) && taint[idx(cnode)] && !(vm && select_count(g, cnode));
                         if ct && nd.val.tt == T_TABLE && !derived.contains_key(&(nd.val.bits as u32)) {
                             // A table a call returned (round_keys(key)): read through its result.
                             tainted_tables.insert(nd.val.bits as u32);
@@ -438,7 +472,8 @@ pub fn lift(g: &Graph, ix: &Index, root: u32, helpers: &HashMap<u32, u32>, budge
                         for (j, a) in args.iter().enumerate() {
                             if j > 0 && *a != NONE {
                                 let v = g.node(*a).val;
-                                if v.tt == T_TABLE {
+                                let tv = v.bits as u32;
+                                if v.tt == T_TABLE && !(vm && !param_tables.contains_key(&tv) && !derived.contains_key(&tv) && frozen(g, ix, tv, first, last)) {
                                     tainted_tables.insert(v.bits as u32);
                                 }
                             }

@@ -510,7 +510,7 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
     collect_names(lua, env, &mut run).map_err(e)?;
     let recon_mode = if run.opts.trace == "deep" && run.opts.recon == "on" { "deep".to_string() } else { run.opts.recon.clone() };
     if let Some(mult) = recon::wanted(&run.opts.mode, &recon_mode, source.len()) {
-        recon::start(lua, mult);
+        recon::start(lua, mult, run.builder.spill().map(|s| s.dir.clone()), &run.opts.run);
     }
     // Mark the root tree (chunk 0); calls into it are not events.
     unsafe {

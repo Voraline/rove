@@ -224,7 +224,14 @@ struct State {
     /// Calls touching a secret: they and what they hold are hidden.
     secret: HashSet<u32>,
     kept_bytes: usize,
+    /// envdeep: table elements kept in the rows (deep keeps up to 256 per table argument: past
+    /// ELEMS_CAP in all, the rest show as "more", which bounds deep's memory).
+    kept_elems: usize,
 }
+
+/// Table elements a deep data trace keeps in all (about 64 bytes each in memory). A normal
+/// trace never reaches it (its row and element budgets are smaller).
+const ELEMS_CAP: usize = 1_000_000;
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -291,7 +298,7 @@ pub(crate) fn start(lua: &Lua, opts: &Options) {
             }
         }
     }
-    STATE.with(|s| *s.borrow_mut() = Some(State { vm: vm_of(lua), deep, calls: Vec::new(), at: HashMap::new(), secret: HashSet::new(), kept_bytes: 0 }));
+    STATE.with(|s| *s.borrow_mut() = Some(State { vm: vm_of(lua), deep, calls: Vec::new(), at: HashMap::new(), secret: HashSet::new(), kept_bytes: 0, kept_elems: 0 }));
 }
 
 /// Registers the light closures (name, function).
@@ -351,6 +358,12 @@ fn conv(run: &Run, st: &mut State, items: &[TapItem], pool: &[u8], vals: &[LValu
                 if k == 0 && items.get(j).is_some_and(|x| x.asize == u32::MAX) {
                     zero = true;
                 }
+                if st.deep && st.kept_elems >= ELEMS_CAP {
+                    // (deep's budget of kept elements is used: the rest of this table is "more")
+                    k += 1;
+                    continue;
+                }
+                st.kept_elems += 1;
                 arr.push(conv(run, st, items, pool, vals, j, secret));
                 k += 1;
             }
@@ -737,6 +750,8 @@ pub(crate) fn finish(lua: &Lua, run: &mut Run) {
         counted,
         recon: Vec::new(),
         recon_note: None,
+        recon_report: Vec::new(),
+        recon_hint: None,
     };
     // Strings the logged events carried (the lineage's ends).
     let mut events: Vec<EventString> = Vec::new();
@@ -767,9 +782,11 @@ pub(crate) fn finish(lua: &Lua, run: &mut Run) {
     let names: HashMap<usize, String> = run.names.iter().map(|(k, v)| (*k, v.name.clone())).collect();
     let secrets = &run.secrets;
     let secret = |b: &[u8]| !secrets.scan(b).is_empty() || secrets.holds_piece(b);
-    let (recon, note) = super::recon::finish(lua, &names, &secret);
+    let (recon, note, report, hint) = super::recon::finish(lua, &names, &secret);
     log.recon = recon;
     log.recon_note = note;
+    log.recon_report = report;
+    log.recon_hint = hint;
     if log.total == 0 && log.buffers.is_empty() && log.findings.is_empty() && log.counted.is_empty() && log.recon.is_empty() {
         // Nothing went through the data trace: no section, no summary field.
         return;
@@ -793,6 +810,19 @@ pub(crate) fn take_report(run: &str) -> Option<Box<CryptoLog>> {
 
 /// The summary's optional `crypto` field.
 pub(crate) fn summary(log: &CryptoLog) -> serde_json::Value {
+    let mut v = summary_base(log);
+    if let Some(o) = v.as_object_mut() {
+        if !log.recon_report.is_empty() {
+            o.insert("report".into(), serde_json::json!(log.recon_report));
+        }
+        if let Some(h) = &log.recon_hint {
+            o.insert("hint".into(), serde_json::json!(h));
+        }
+    }
+    v
+}
+
+fn summary_base(log: &CryptoLog) -> serde_json::Value {
     serde_json::json!({
         "trace": log.trace,
         "algorithms": log.findings.iter().map(|f| f.algorithm.clone()).collect::<Vec<_>>(),

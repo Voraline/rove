@@ -1,17 +1,21 @@
 {
-    "_doc": "envrecon corpus expectations (31 Dec). Variants: plain (tests/plain), 1l (obf.py oneline), vm (obf.py vm: XOR-encrypted source in a buffer, loadstring'd, builtins through tables), mkvm (mkvm2.py: every script function a closure of one interpreter proto, registers in tables). verify = the log's reconstruction must say verified for that variant; no_verify = it must NOT say verified (status partial or none). structure/alg/rounds: substrings the reconstruction header must contain. Outputs are compared with the run's own recorded outputs (r00 uses math.random). <variant>_structure (e.g. mkvm_structure) replaces structure for that variant: mkvm keeps no debug names, so name-dependent strings (for n = 1, #data) cannot appear there. absent: substrings the reconstruction header must NOT contain (a wrong name). r11-r14 were written by the review (31 Dec) without looking at the lifter; gen/gencheck.py also runs every reconstruction on fresh inputs against the original function. r15 (envbudget, 31 Dec): the owner's budget case in small: a LuaAuth-shaped loader runs several million ops in one call before RC4 + XTEA; one run-wide budget rebuilt nothing after the loader, per-call budgets cut the loader alone (the log must say so) and rebuild both ciphers.",
+    "_doc": "envrecon corpus expectations (31 Dec). Variants: plain (tests/plain), 1l (obf.py oneline), vm (obf.py vm: XOR-encrypted source in a buffer, loadstring'd, builtins through tables), mkvm (mkvm2.py: every script function a closure of one interpreter proto, registers in tables). verify = the log's reconstruction must say verified for that variant; no_verify = it must NOT say verified (status partial or none). structure/alg/rounds: substrings the reconstruction header must contain. Outputs are compared with the run's own recorded outputs (r00 uses math.random). <variant>_structure (e.g. mkvm_structure) replaces structure for that variant: mkvm keeps no debug names, so name-dependent strings (for n = 1, #data) cannot appear there. absent: substrings the reconstruction header must NOT contain (a wrong name). r11-r14 were written by the review (31 Dec) without looking at the lifter; gen/gencheck.py also runs every reconstruction on fresh inputs against the original function. r15 (envbudget, 31 Dec): the owner's budget case in small: a LuaAuth-shaped loader runs several million ops in one call before RC4 + XTEA; one run-wide budget rebuilt nothing after the loader, per-call budgets cut the loader alone (the log must say so) and rebuild both ciphers. pvmify/pmedium (envdeep, 1 Jan): <name>-PVmify / <name>-PMedium, the plain script built by Prometheus (MIT) with its Vmify and Medium presets: an interpreter VM around the whole script, every function a closure of it. Their expectations are what the reconstruction reaches on them (ROVE_RECON_MS=60000 in the unit test; a regression guard, not the plain form's bar): <variant>_alg/_structure/_captured/_also hold the plain form's strings it reaches, <variant>_inverse false where the inverse is not checked.",
     "r00-feistel": {
         "variants": [
             "plain",
             "1l",
             "vm",
-            "mkvm"
+            "mkvm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [
             "plain",
             "1l",
             "vm",
-            "mkvm"
+            "mkvm",
+            "pvmify",
+            "pmedium"
         ],
         "structure": [
             "Feistel network",
@@ -29,7 +33,9 @@
             "plain",
             "1l",
             "vm",
-            "mkvm"
+            "mkvm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [
             "plain",
@@ -53,13 +59,17 @@
             "plain",
             "1l",
             "vm",
-            "mkvm"
+            "mkvm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [
             "plain",
             "1l",
             "vm",
-            "mkvm"
+            "mkvm",
+            "pvmify",
+            "pmedium"
         ],
         "alg": [
             "RC4"
@@ -72,6 +82,12 @@
         "mkvm_structure": [
             "KSA",
             "PRGA"
+        ],
+        "pvmify_alg": [],
+        "pvmify_structure": [],
+        "pmedium_structure": [
+            "KSA",
+            "PRGA"
         ]
     },
     "r03-tea": {
@@ -79,7 +95,9 @@
             "plain",
             "1l",
             "vm",
-            "mkvm"
+            "mkvm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [
             "plain",
@@ -93,18 +111,24 @@
         "structure": [
             "32 rounds",
             "0x9E3779B9"
-        ]
+        ],
+        "pmedium_alg": [],
+        "pmedium_structure": []
     },
     "r04-xtea": {
         "variants": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "alg": [
             "XTEA"
@@ -112,16 +136,26 @@
         "structure": [
             "32 rounds",
             "bit32.band(sum, 3)"
+        ],
+        "pvmify_structure": [
+            "32 rounds"
+        ],
+        "pmedium_structure": [
+            "32 rounds"
         ]
     },
     "r05-toy-spn": {
         "variants": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [
-            "plain"
+            "plain",
+            "pvmify",
+            "pmedium"
         ],
         "structure": [
             "substitution-permutation network",
@@ -131,20 +165,30 @@
         ],
         "absent": [
             "for i = 1, #key"
-        ]
+        ],
+        "pvmify_structure": [
+            "substitution-permutation network",
+            "S-box",
+            "256 entries"
+        ],
+        "pmedium_structure": []
     },
     "r06-lcg-stream": {
         "variants": [
             "plain",
             "1l",
             "vm",
-            "mkvm"
+            "mkvm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [
             "plain",
             "1l",
             "vm",
-            "mkvm"
+            "mkvm",
+            "pvmify",
+            "pmedium"
         ],
         "alg": [
             "LCG",
@@ -178,19 +222,24 @@
         "variants": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [],
         "alg": [
             "base64",
             "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210-_"
-        ]
+        ],
+        "pvmify_alg": []
     },
     "r08-aes128": {
         "variants": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [],
         "alg": [
@@ -206,7 +255,9 @@
         "variants": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "no_verify": [
             "plain",
@@ -216,24 +267,35 @@
         "structure": [
             "branch",
             "only one way"
-        ]
+        ],
+        "verify": [
+            "pvmify",
+            "pmedium"
+        ],
+        "pvmify_structure": []
     },
     "r10-stateful-nonce": {
         "variants": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "structure": [
             "state",
             "nonce",
             "in order"
-        ]
+        ],
+        "pvmify_structure": [],
+        "pmedium_structure": []
     },
     "_perf": {
         "~/relcheck/envfix3/OWNER-obfuscated_test.lua": "baseline 10.3 s run (13.8 s wall, idle 2) on efee5bda5 under load 34; recon may add at most ~1 s",
@@ -243,17 +305,23 @@
         "variants": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "structure": [
             "ARX (add-rotate-XOR) in arx_encrypt, 20 rounds",
             "Speck-style rotations by 8 and 3"
-        ]
+        ],
+        "pvmify_structure": [],
+        "pmedium_structure": []
     },
     "r12-feistel16": {
         "variants": [
@@ -280,12 +348,16 @@
         "variants": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "verify": [
             "plain",
             "1l",
-            "vm"
+            "vm",
+            "pvmify",
+            "pmedium"
         ],
         "alg": [
             "xorshift PRNG",

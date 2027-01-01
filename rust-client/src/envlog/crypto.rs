@@ -284,6 +284,13 @@ pub struct CryptoLog {
     /// What the reconstruction trace saw (ops, cut), when it ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recon_note: Option<String>,
+    /// envdeep: trace "deep"'s report, lines at the top of the section (what it traced, folded,
+    /// rebuilt, and in what time).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recon_report: Vec<String>,
+    /// "deep" when a normal trace was cut where deep would have gone on (the page offers it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recon_hint: Option<String>,
 }
 
 /// One reconstructed algorithm (envrecon): Lua that reproduces what a script

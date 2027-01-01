@@ -156,6 +156,12 @@ pub struct Frame {
     pub last: NodeId,
     pub pc0: u32,
     pub unwound: bool,
+    /// envdeep: ops of it the trace followed without recording them (a loop that repeated
+    /// itself was skipped; LSKIP / LRESUME), and their iterations. A frame with holes is not
+    /// rebuilt as checked (what the skipped iterations computed is not in the graph).
+    pub holes: u64,
+    pub hole_iters: u64,
+    pub skips: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -208,7 +214,7 @@ pub struct Graph {
     pub cut: bool,
     pub ops: u64,
     /// Regions the engine stopped alone (RCUT): (root frame, or NONE when its records were
-    /// rolled back out of the stream; root proto id; why: 1 its op budget, 2 plumbing, 3 the run's memory full, 4 the stream grew by a quarter of what was free while it was open; ops it
+    /// rolled back out of the stream; root proto id; why: 1 its op budget, 2 plumbing, 3 the run's memory full, 4 the stream grew by a quarter of what was free while it was open, 5 (envdeep) a folded loop ran past its fold budget; ops it
     /// had traced). Their open frames were unwound.
     pub rcuts: Vec<(u32, u32, u8, u64)>,
     // replay state
@@ -534,6 +540,12 @@ impl Graph {
     /// Replays the stream.
     pub fn build(&mut self, w: &[u64]) {
         self.prepass(w);
+        self.feed(w);
+    }
+
+    /// Replays whole records (envdeep: a spilled stream is fed chunk by chunk, after its strings
+    /// and protos were read by `prepass` over all of it).
+    pub fn feed(&mut self, w: &[u64]) {
         let mut r = Rd { w, i: 0 };
         let mut steps = 0u32;
         while r.i < w.len() {
@@ -631,6 +643,39 @@ impl Graph {
                     let f = if rolled { NONE } else { self.serial_frame.get(&s).copied().unwrap_or(NONE) };
                     self.rcuts.push((f, proto, ((w0 >> 8) & 0xff) as u8, ops));
                 }
+                15 => {
+                    // LSKIP: the frame's loop repeated itself; what follows of it is not recorded.
+                    let s = (r.next() & 0xffff_ffff) as u32;
+                    if let Some(&f) = self.serial_frame.get(&s) {
+                        self.frames[f as usize].skips += 1;
+                        self.frames[f as usize].holes += 1;
+                    }
+                }
+                16 => {
+                    // LRESUME: its registers and the upvalues it wrote are unknown again.
+                    let s = r.next() as u32;
+                    let ops = r.next();
+                    let iters = r.next();
+                    let nloc = ((w0 >> 8) & 0xff) as usize;
+                    let over = (w0 >> 16) & 1 != 0;
+                    let locs: Vec<u64> = (0..nloc).map(|_| r.next()).collect();
+                    if let Some(&f) = self.serial_frame.get(&s) {
+                        let base = self.frames[f as usize].base;
+                        self.frames[f as usize].holes += ops;
+                        self.frames[f as usize].hole_iters += iters;
+                        for k in 0..256u64 {
+                            self.shadow.remove(&base.wrapping_add(16 * k));
+                        }
+                    }
+                    if over {
+                        self.shadow.clear();
+                    } else {
+                        for l in locs {
+                            self.shadow.remove(&l);
+                        }
+                    }
+                }
+                17 => {}
                 13 => {
                     let old = r.next();
                     let new = r.next();
@@ -652,7 +697,7 @@ impl Graph {
         // Frames still open: their guards' outcomes are unknown (2).
     }
 
-    fn prepass(&mut self, w: &[u64]) {
+    pub fn prepass(&mut self, w: &[u64]) {
         let mut r = Rd { w, i: 0 };
         while r.i < w.len() {
             let w0 = r.next();
@@ -734,6 +779,9 @@ impl Graph {
                 12 => r.i += 2,
                 13 => r.i += 3,
                 14 => r.i += 3,
+                15 => r.i += 1,
+                16 => r.i += 3 + nv,
+                17 => {}
                 _ => break,
             }
         }
@@ -779,6 +827,9 @@ impl Graph {
             last: NONE,
             pc0,
             unwound: false,
+            holes: 0,
+            hole_iters: 0,
+            skips: 0,
         });
         self.frame_open.push(true);
         self.serial_frame.insert(serial, fidx);

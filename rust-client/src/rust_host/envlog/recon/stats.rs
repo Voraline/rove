@@ -107,6 +107,9 @@ pub(crate) fn dump(w: &[u64], ops: u64, cut: u8) {
             10 => n_cut += 1,
             13 => i += 3,
             14 => i += 3,
+            15 => i += 1,
+            16 => i += 3 + nv,
+            17 => {}
             _ => break,
         }
         let len = (i - start) as u64;

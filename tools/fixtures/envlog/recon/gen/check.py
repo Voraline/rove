@@ -9,7 +9,8 @@ fails = 0; total = 0
 for name, e in exp.items():
     if name.startswith("_"): continue
     for v in e["variants"]:
-        base = {"plain": name, "1l": name + "-1l", "vm": name + "-vm", "mkvm": "r-%s-mkvm" % short.get(name, "?")}[v]
+        base = {"plain": name, "1l": name + "-1l", "vm": name + "-vm", "mkvm": "r-%s-mkvm" % short.get(name, "?"),
+                "pvmify": name + "-PVmify", "pmedium": name + "-PMedium"}[v]
         rp = os.path.join(out, base + ".recon"); lp = os.path.join(out, base + ".lua")
         wp = os.path.join(out, base, "envlog.lua")
         if os.path.exists(rp):
@@ -36,9 +37,9 @@ for name, e in exp.items():
                 if sub not in text: probs.append("%s missing %r" % (k, sub))
         for sub in e.get(v + "_absent", e.get("absent", [])):
             if sub in text: probs.append("must not say %r" % sub)
-        for sub in e.get("also", []):
+        for sub in e.get(v + "_also", e.get("also", [])):
             if sub not in log: probs.append("log missing %r" % sub)
-        if e.get("inverse") and "recovers the inputs" not in r: probs.append("no checked inverse")
+        if e.get(v + "_inverse", e.get("inverse")) and "recovers the inputs" not in r: probs.append("no checked inverse")
         total += 1
         if probs: fails += 1
         print(("FAIL " if probs else "ok   ") + base + ("  " + "; ".join(probs) if probs else "") + "  [" + ", ".join(h.split(" (")[0][3:] + "=" + h.split(" (")[1].split(":")[0] for h in heads) + "]")

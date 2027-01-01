@@ -32,6 +32,13 @@
 //   UNWIND w0: 11; w1: serial (a frame left without its RETURN: an error)
 //   REBASE w0: 12; w1: serial; w2: new base address (PREPVARARGS moved the frame)
 //   RESTACK w0: 13; w1: old stack; w2: new stack; w3: size in bytes (a thread's stack moved)
+//   LSKIP  w0: 15 | pc<<32; w1: serial | iterations<<32 (envdeep: the frame's loop at pc repeats
+//          itself; its ops are not recorded from here)
+//   LRESUME w0: 16 | nlocs<<8 | overflow<<16; w1: serial; w2: ops skipped; w3: iterations skipped;
+//          nlocs words: upvalue locations written while skipped (overflow: more than that). The
+//          frame's registers are unknown again; tables written meanwhile are snapshotted again.
+//   WINDOW w0: 17 (envdeep: a new window; objects and snapshots are described again after it,
+//          so a window is read as a graph of its own)
 //   RCUT   w0: 14 | why<<8 | rolled<<16; w1: root serial; w2: ops; w3: root proto id (one region
 //          stopped, the run goes on; why 1: its op budget, 2: plumbing, no arithmetic, 3: the run's
 //          budgets (memory) would not hold it). rolled: its
@@ -74,6 +81,9 @@ enum
     RK_REBASE = 12,
     RK_RESTACK = 13,
     RK_RCUT = 14,
+    RK_LSKIP = 15,
+    RK_LRESUME = 16,
+    RK_WINDOW = 17,
 };
 
 static const uint32_t K_CLOSURE = 16;
@@ -89,6 +99,7 @@ struct ReconRegion
     uint64_t ops;
     uint64_t arith; // arithmetic / bit / byte ops seen (the plumbing test)
     size_t w0;      // the stream's size when it started (its records bound: half the run's)
+    uint64_t folded = 0; // envdeep: ops its loops ran folded (followed, not recorded)
 };
 
 enum
@@ -113,7 +124,38 @@ struct ReconFrame
     uint32_t fast_call; // RP_FAST: the CALL's pc
     bool traced;
     uint32_t region;
+    // envdeep loop skip: the frame's running op hash (from its region's skip_after on), and
+    // while a loop is skipped, its pc range, what it skipped and the upvalues it wrote.
+    bool skip;
+    bool quiet; // under a skipped loop: nothing below starts a region
+    uint8_t sk_nloc;
+    bool sk_over;
+    uint32_t sk_lo, sk_hi, sk_target;
+    uint64_t h;
+    uint64_t sk_ops;
+    uint32_t sk_iters;
+    uint64_t sk_loc[8];
 };
+
+// envdeep: a loop of a traced frame (key: serial << 32 | its back-edge target).
+struct ReconLoop
+{
+    uint64_t h_at = 0;
+    uint32_t iters = 0;
+    uint32_t stale = 0;
+    bool full = false;
+    std::unordered_set<uint64_t> seen;
+};
+
+// envdeep: a closure whose region was cut is traced again at its 2nd, 4th, 8th, 16th later call.
+struct ReconRetry
+{
+    uint32_t cuts = 0;
+    uint32_t wait = 0;
+    uint32_t seen = 0;
+};
+
+typedef void (*ReconSpillFn)(void* ctx, const uint64_t* w, size_t n);
 
 struct ReconThread
 {
@@ -169,7 +211,48 @@ struct RoveRecon
     // past the cap, a rollback forgets every snapshot.
     std::vector<const void*> u_written;
     bool u_written_all = false;
+    // envdeep (trace "deep"; all zero keeps the classic in-memory stream). Spill: full chunks of
+    // the stream go to the Rust side (written to disk there), so the stream in memory is one
+    // chunk; a region taken back stays in the stream and its RCUT (rolled) tells the reader to
+    // drop it (rolled_words: those words, not counted against the budget).
+    ReconSpillFn spill = nullptr;
+    void* spill_ctx = nullptr;
+    size_t spilled = 0;
+    size_t chunk_words = 0;
+    size_t rolled_words = 0;
+    bool retrace = false;
+    uint64_t skip_after = 0; // a region's recorded ops after which its repeating loops are skipped
+    uint64_t window_ops = 0;
+    uint64_t next_window = 0;
+    uint64_t skipped = 0; // ops run in skipped loops
+    uint32_t skips = 0;
+    uint32_t retraced = 0;
+    uint32_t windows = 0;
+    std::unordered_map<uint64_t, ReconLoop> loops;
+    std::unordered_map<const void*, ReconRetry> retry;
+    std::unordered_map<const void*, uint32_t> pcuts;
 };
+
+// The stream's logical size (what was handed over plus what is in memory), and what counts
+// against the budgets (less the regions taken back in place).
+static inline size_t recon_wlen(const RoveRecon* R)
+{
+    return R->spilled + R->w.size();
+}
+static inline size_t recon_live(const RoveRecon* R)
+{
+    size_t n = recon_wlen(R);
+    return n > R->rolled_words ? n - R->rolled_words : 0;
+}
+
+static void recon_handoff(RoveRecon* R)
+{
+    if (!R->spill || R->w.empty())
+        return;
+    R->spill(R->spill_ctx, R->w.data(), R->w.size());
+    R->spilled += R->w.size();
+    R->w.clear();
+}
 
 static const size_t U_WRITTEN_CAP = 1 << 16;
 
@@ -177,7 +260,7 @@ static const size_t U_WRITTEN_CAP = 1 << 16;
 // end): a rollback of it keeps them.
 static inline void recon_keep(RoveRecon* R, size_t n)
 {
-    if (R->mark_ok)
+    if (R->mark_ok && !R->spill)
         R->replay.insert(R->replay.end(), R->w.end() - n, R->w.end());
 }
 
@@ -515,14 +598,34 @@ static bool recon_new_region(RoveRecon* R, Closure* cl, Proto* p, uint32_t* rg)
         cc++;
     if (pcn < UINT32_MAX)
         pcn++;
+    if (!ok && R->retrace && !R->retry.empty())
+    {
+        // A closure whose region was cut: traced again on its 2nd, 4th, 8th, 16th later call.
+        auto it = R->retry.find(cl);
+        if (it != R->retry.end() && it->second.wait && ++it->second.seen >= it->second.wait)
+        {
+            it->second.wait = 0;
+            ok = true;
+            R->retraced++;
+        }
+    }
     if (!ok)
         return false;
+    if (R->window_ops && R->traced >= R->next_window)
+    {
+        // A new window (between regions): what was described is described again after it.
+        R->next_window = R->traced + R->window_ops;
+        R->objs.clear();
+        R->snapped.clear();
+        R->windows++;
+        R->w.push_back(RK_WINDOW);
+    }
     *rg = uint32_t(R->regions.size());
-    R->regions.push_back(ReconRegion{0, recon_proto(R, p), cl, true, 0, 0, R->w.size()});
+    R->regions.push_back(ReconRegion{0, recon_proto(R, p), cl, true, 0, 0, recon_wlen(R), 0});
     // The newest region can be rolled back (the one before cannot any more).
     R->mark_region = *rg;
     R->mark_ok = true;
-    R->mark = R->w.size();
+    R->mark = recon_wlen(R);
     R->u_strs.clear();
     R->u_objs.clear();
     R->u_snapped.clear();
@@ -537,7 +640,10 @@ static bool recon_new_region(RoveRecon* R, Closure* cl, Proto* p, uint32_t* rg)
 // The newest region's records out of the stream again (recon_cut_region).
 static void recon_rollback(RoveRecon* R, ReconRegion& G)
 {
-    R->w.resize(R->mark);
+    if (R->spill)
+        R->rolled_words += recon_wlen(R) - std::min(recon_wlen(R), R->mark); // the reader drops it (RCUT rolled)
+    else
+        R->w.resize(R->mark);
     for (const TString* t : R->u_strs)
         R->strs.erase(t);
     for (const void* o : R->u_objs)
@@ -551,7 +657,8 @@ static void recon_rollback(RoveRecon* R, ReconRegion& G)
             R->snapped.erase(o);
     R->str_used -= std::min(R->str_used, R->u_strbytes);
     R->snap_used -= std::min(R->snap_used, R->u_snapn);
-    R->w.insert(R->w.end(), R->replay.begin(), R->replay.end());
+    if (!R->spill)
+        R->w.insert(R->w.end(), R->replay.begin(), R->replay.end());
     R->traced -= std::min(R->traced, G.ops);
     R->mark_ok = false;
     R->mark_region = UINT32_MAX;
@@ -571,6 +678,21 @@ static void recon_cut_region(RoveRecon* R, lua_State* L, ReconThread* T, uint32_
     G.alive = false;
     R->rcut++;
     R->starts[G.cl] = K_CLOSURE; // it would run past again: its later calls start no region
+    if (R->retrace && why != 2)
+    {
+        // envdeep: ... unless it is traced again, at its 2nd, 4th, 8th and 16th later call (a
+        // later call may be smaller); a function cut 4 times is not.
+        uint32_t& pc = R->pcuts[G.cl->l.p];
+        ReconRetry& rt = R->retry[G.cl];
+        rt.cuts++;
+        if (++pc < 4 && rt.cuts <= 4)
+        {
+            rt.wait = 1u << rt.cuts;
+            rt.seen = 0;
+        }
+        else
+            rt.wait = 0;
+    }
     bool rolled = R->mark_ok && R->mark_region == rg;
     if (rolled)
         recon_rollback(R, G);
@@ -586,6 +708,7 @@ static void recon_cut_region(RoveRecon* R, lua_State* L, ReconThread* T, uint32_
             R->w.push_back(f.serial);
         }
         f.traced = false;
+        f.skip = false; // (what it calls after the cut starts regions of its own again)
         if (f.pend != RP_REBASE)
             f.pend = RP_NONE;
         CallInfo* fci = L->base_ci + f.depth;
@@ -596,7 +719,7 @@ static void recon_cut_region(RoveRecon* R, lua_State* L, ReconThread* T, uint32_
     R->w.push_back(G.root);
     R->w.push_back(G.ops);
     R->w.push_back(G.proto);
-    if (!rolled && R->mark_ok)
+    if (!rolled && R->mark_ok && !R->spill)
         R->replay.insert(R->replay.end(), R->w.begin() + at, R->w.end());
 }
 
@@ -661,6 +784,86 @@ static inline bool recon_arith_builtin(int bf)
     return (bf >= 2 && bf <= 39) || bf == 41 || bf == 42 || (bf >= 46 && bf <= 48) || bf == 55 || bf == 56 || bf == 59 || (bf >= 64 && bf <= 77);
 }
 
+// envdeep loop skip. A back edge (JUMPBACK, FORNLOOP, FORGLOOP) ends an iteration of the loop it
+// closes; its hash is the sum of the pcs run since the last one (a multiset: nested loops and
+// branches included). A loop whose last 64 iterations brought no hash it had not seen (after at
+// least 32) is skipped: the frame's ops are followed, not recorded, until the loop brings a new
+// one, its pc leaves the loop, or the frame returns. Only regions past skip_after recorded ops.
+// A loop is folded only after 2048 iterations (in all its runs): a cipher's loops over a message
+// (RC4's PRGA, a block loop) stay whole the first times they run, so they are rebuilt; an
+// interpreter's dispatch loop or a decompressor runs far past it. (At 32, RC4 in the envbudget
+// loader case was folded and no longer named in deep.)
+static const uint32_t SKIP_MIN_ITERS = 2048;
+static const uint32_t SKIP_STALE = 64;
+static const size_t SKIP_SEEN_CAP = 4096;
+static const size_t SKIP_LOOPS_CAP = 1 << 17;
+// Following a folded loop costs about as much as recording it, minus the memory: a loop folded for
+// SKIP_FOLD_MAX ops (in all, in one call) is stopped like a call past its budget (5; traced again on a later call), and
+// once the run has folded SKIP_RUN_MAX ops a folded loop is stopped after SKIP_FOLD_LATE. (A
+// qa1-style script that loops 1.4 billion ops otherwise runs 10x slower than with deep's old cut.)
+static const uint64_t SKIP_FOLD_MAX = 4u << 20;
+static const uint64_t SKIP_RUN_MAX = 96u << 20;
+static const uint64_t SKIP_FOLD_LATE = 1u << 16;
+
+static inline uint64_t recon_mix(uint32_t pc)
+{
+    uint64_t x = uint64_t(pc) * 0x9E3779B97F4A7C15ull;
+    return x ^ (x >> 29);
+}
+
+// The back edge's target, or UINT32_MAX (not a back edge).
+static inline uint32_t recon_back_target(uint8_t op, Instruction insn, uint32_t ipc)
+{
+    switch (op)
+    {
+    case LOP_JUMPBACK:
+    case LOP_FORNLOOP:
+    case LOP_FORGLOOP:
+    {
+        int64_t t = int64_t(ipc) + 1 + LUAU_INSN_D(insn);
+        return t >= 0 && uint32_t(t) <= ipc ? uint32_t(t) : UINT32_MAX;
+    }
+    default:
+        return UINT32_MAX;
+    }
+}
+
+// An iteration of the loop at `target` ended: true when its hash is one the loop had not seen.
+static bool recon_iteration(RoveRecon* R, ReconFrame& F, uint32_t target, ReconLoop** out)
+{
+    if (R->loops.size() >= SKIP_LOOPS_CAP)
+        R->loops.clear();
+    ReconLoop& lp = R->loops[(uint64_t(F.serial) << 32) | target];
+    uint64_t ih = F.h - lp.h_at;
+    lp.h_at = F.h;
+    lp.iters++;
+    *out = &lp;
+    if (lp.iters == 1)
+        return true; // (its first end: the hash spans what ran before the loop)
+    bool fresh = false;
+    if (!lp.full)
+    {
+        fresh = lp.seen.insert(ih).second;
+        if (lp.seen.size() >= SKIP_SEEN_CAP)
+            lp.full = true; // too varied: never skipped
+    }
+    else
+        fresh = true;
+    lp.stale = fresh ? 0 : lp.stale + 1;
+    return fresh;
+}
+
+static void recon_resume(RoveRecon* R, ReconFrame& F)
+{
+    F.skip = false;
+    R->w.push_back(RK_LRESUME | (uint64_t(F.sk_nloc) << 8) | (uint64_t(F.sk_over ? 1 : 0) << 16));
+    R->w.push_back(F.serial);
+    R->w.push_back(F.sk_ops);
+    R->w.push_back(F.sk_iters);
+    for (int i = 0; i < F.sk_nloc; i++)
+        R->w.push_back(F.sk_loc[i]);
+}
+
 extern "C" void rove_envlog_recon_op(lua_State* L, const Instruction* pc)
 {
     RoveEnvlog* E = L->global->rovepins;
@@ -668,7 +871,9 @@ extern "C" void rove_envlog_recon_op(lua_State* L, const Instruction* pc)
         return;
     RoveRecon* R = E->recon;
     R->ops++;
-    if (R->w.size() > R->max_words + (R->max_words >> 4))
+    if (R->spill && R->w.size() >= R->chunk_words)
+        recon_handoff(R);
+    if (recon_live(R) > R->max_words + (R->max_words >> 4))
     {
         recon_stop(R, 1); // (records no region can take back)
         return;
@@ -735,17 +940,26 @@ extern "C" void rove_envlog_recon_op(lua_State* L, const Instruction* pc)
     if (T->fr.empty() || T->fr.back().depth < depth)
     {
         ReconFrame* up = T->fr.empty() ? nullptr : &T->fr.back();
-        bool inherit = up && up->traced && R->regions[up->region].alive;
-        if (!inherit && (R->traced >= R->max_ops - (R->max_ops >> 4) || R->w.size() >= R->max_words - (R->max_words >> 4)))
+        bool quiet = up && (up->quiet || up->skip);
+        bool inherit = up && up->traced && !quiet && R->regions[up->region].alive;
+        if (!inherit && !quiet && (R->traced >= R->max_ops - (R->max_ops >> 4) || recon_live(R) >= R->max_words - (R->max_words >> 4)))
         {
             // Nearly full: no room for another region (the trace stops, its hook with it).
             recon_stop(R, 1);
             return;
         }
         uint32_t rg = inherit ? up->region : 0;
-        bool tr = inherit || recon_new_region(R, cl, p, &rg);
+        bool tr = inherit || (!quiet && recon_new_region(R, cl, p, &rg));
         ReconFrame nf;
         nf.traced = tr;
+        nf.skip = false;
+        nf.quiet = quiet;
+        nf.sk_nloc = 0;
+        nf.sk_over = false;
+        nf.sk_lo = nf.sk_hi = nf.sk_target = 0;
+        nf.h = 0;
+        nf.sk_ops = 0;
+        nf.sk_iters = 0;
         nf.region = rg;
         nf.depth = depth;
         nf.cl = cl;
@@ -795,6 +1009,7 @@ frame_known:
         R->w.push_back(F.serial);
         recon_keep(R, 2);
         F.traced = false;
+        F.skip = false;
         if (F.pend != RP_REBASE)
             F.pend = RP_NONE;
     }
@@ -821,6 +1036,64 @@ frame_known:
     }
     if (F.pend != RP_NONE)
         recon_flush_pending(R, L, F, ipc);
+    bool resumed = false;
+    if (F.skip)
+    {
+        // A skipped loop: followed (its hash, what it writes), not recorded.
+        bool leave = ipc < F.sk_lo || ipc > F.sk_hi || op == LOP_RETURN;
+        if (!leave)
+        {
+            F.h += recon_mix(ipc);
+            uint32_t tg = recon_back_target(op, insn, ipc);
+            if (tg != UINT32_MAX)
+            {
+                ReconLoop* lp;
+                bool fresh = recon_iteration(R, F, tg, &lp);
+                if (tg == F.sk_target)
+                {
+                    if (fresh)
+                        leave = true; // a new phase: recorded from this op on
+                    else
+                        F.sk_iters++;
+                }
+            }
+        }
+        if (!leave && R->regions[F.region].alive &&
+            (R->regions[F.region].folded >= SKIP_FOLD_MAX || (R->skipped >= SKIP_RUN_MAX && F.sk_ops >= SKIP_FOLD_LATE)))
+        {
+            recon_cut_region(R, L, T, F.region, 5);
+            return;
+        }
+        if (!leave)
+        {
+            F.sk_ops++;
+            R->skipped++;
+            R->regions[F.region].folded++;
+            if (!R->snapped.empty())
+                recon_each_written(L, p, ipc, insn, L->base, [R](LuaTable* h) { R->snapped.erase(h); });
+            if (op == LOP_SETUPVAL)
+            {
+                const TValue* v;
+                uint64_t loc;
+                recon_upref(R, cl, LUAU_INSN_B(insn), &v, &loc);
+                bool have = false;
+                for (int i = 0; i < F.sk_nloc; i++)
+                    have = have || F.sk_loc[i] == loc;
+                if (!have)
+                {
+                    if (F.sk_nloc < 8)
+                        F.sk_loc[F.sk_nloc++] = loc;
+                    else
+                        F.sk_over = true;
+                }
+            }
+            else if (op == LOP_CLOSEUPVALS)
+                recon_close_uv(R, L, L->base + LUAU_INSN_A(insn));
+            return;
+        }
+        recon_resume(R, F);
+        resumed = true;
+    }
     {
         if (R->mark_ok && F.region != R->mark_region)
             R->mark_ok = false; // another region's records follow the mark
@@ -849,13 +1122,13 @@ frame_known:
         // its decompressor and a callback, each too interleaved to be taken back, filled all of
         // it and stopped the run for what came after. (The newest region is taken back when the
         // memory is full, at no cost: no bound for it.)
-        if (!why && (G.ops & 1023) == 0 && R->w.size() > G.w0 && !(R->mark_ok && R->mark_region == F.region))
+        if (!why && (G.ops & 1023) == 0 && recon_wlen(R) > G.w0 && !(R->mark_ok && R->mark_region == F.region))
         {
             size_t free0 = R->max_words > G.w0 ? R->max_words - G.w0 : 0;
-            if (R->w.size() - G.w0 > (free0 >> 2))
+            if (recon_wlen(R) - G.w0 > (free0 >> 2))
                 why = 4;
         }
-        if (!why && (R->traced > R->max_ops || R->w.size() > R->max_words))
+        if (!why && (R->traced > R->max_ops || recon_live(R) > R->max_words))
         {
             if (!(R->mark_ok && R->mark_region == F.region))
             {
@@ -1192,6 +1465,30 @@ frame_known:
     R->w.push_back(uint64_t(F.serial) | (extra << 32));
     R->w.push_back(uint64_t(insn) | (uint64_t(aux) << 32));
     R->w.insert(R->w.end(), R->sc.begin(), R->sc.end());
+    if (R->skip_after && !resumed && R->regions[F.region].ops >= R->skip_after)
+    {
+        F.h += recon_mix(ipc);
+        uint32_t tg = recon_back_target(op, insn, ipc);
+        if (tg != UINT32_MAX)
+        {
+            ReconLoop* lp;
+            recon_iteration(R, F, tg, &lp);
+            if (lp->iters >= SKIP_MIN_ITERS && lp->stale >= SKIP_STALE && !lp->full)
+            {
+                F.skip = true;
+                F.sk_lo = tg;
+                F.sk_hi = ipc;
+                F.sk_target = tg;
+                F.sk_ops = 0;
+                F.sk_iters = 0;
+                F.sk_nloc = 0;
+                F.sk_over = false;
+                R->skips++;
+                R->w.push_back(RK_LSKIP | (uint64_t(ipc) << 32));
+                R->w.push_back(uint64_t(F.serial) | (uint64_t(lp->iters) << 32));
+            }
+        }
+    }
     if (op == LOP_RETURN)
     {
         recon_close_uv(R, L, base);
@@ -1216,7 +1513,11 @@ static void recon_freeobj(RoveRecon* R, GCObject* o)
         return;
     }
     if (o->gch.tt == LUA_TFUNCTION)
+    {
         R->starts.erase(o);
+        if (!R->retry.empty())
+            R->retry.erase(o);
+    }
     if (R->objs.erase(o))
     {
         R->snapped.erase(o);
@@ -1246,6 +1547,54 @@ extern "C" void rove_envlog_recon_config(lua_State* L, uint64_t max_ops, uint64_
     E->recon = R;
     rove_envrecon_runs++;
     rove_envrecon_on = true;
+}
+
+// envdeep: trace "deep" spills its stream (full chunks of `chunk_words` go to `spill`, which
+// writes them to disk), skips loops that repeat in regions past `skip_after` recorded ops, starts
+// a new window every `window_ops` traced ops and traces a cut function again on later calls.
+extern "C" void rove_envlog_recon_deep(lua_State* L, ReconSpillFn spill, void* ctx, uint64_t chunk_words, uint64_t skip_after, uint64_t window_ops)
+{
+    RoveEnvlog* E = L->global->rovepins;
+    if (!E || !E->recon)
+        return;
+    RoveRecon* R = E->recon;
+    R->retrace = true;
+    R->skip_after = skip_after;
+    R->window_ops = window_ops;
+    R->next_window = window_ops;
+    if (spill && chunk_words)
+    {
+        R->spill = spill;
+        R->spill_ctx = ctx;
+        R->chunk_words = size_t(chunk_words);
+        std::vector<uint64_t>().swap(R->w);
+        R->w.reserve(R->chunk_words + (size_t(1) << 16));
+    }
+}
+
+struct RoveReconDeepOut
+{
+    uint64_t skipped; // ops run in skipped loops
+    uint32_t skips;
+    uint32_t retraced;
+    uint32_t windows;
+    uint64_t spilled; // words handed over
+    uint64_t rolled;  // of them, words of regions taken back in place
+};
+
+extern "C" void rove_envlog_recon_deep_stats(lua_State* L, RoveReconDeepOut* out)
+{
+    memset(out, 0, sizeof(*out));
+    RoveEnvlog* E = L->global->rovepins;
+    if (!E || !E->recon)
+        return;
+    RoveRecon* R = E->recon;
+    out->skipped = R->skipped;
+    out->skips = R->skips;
+    out->retraced = R->retraced;
+    out->windows = R->windows;
+    out->spilled = R->spilled;
+    out->rolled = R->rolled_words;
 }
 
 struct RoveReconOut
@@ -1310,6 +1659,8 @@ extern "C" void rove_envlog_recon_take(lua_State* L, RoveReconOut* out)
         for (int j = 0; j < p->sizeupvalues; j++)
             R->w.push_back(upn[j]);
     }
+    if (R->spill)
+        recon_handoff(R); // all of it is on the Rust side now
     out->w = R->w.data();
     out->n = R->w.size();
     out->ops = R->traced;
