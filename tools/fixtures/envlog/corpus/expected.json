@@ -2160,6 +2160,26 @@
     "^-- algorithm: (?!unknown)"
    ]
   },
+  "s123-g2-class-inherit": {
+   "output_contains": [
+    "G2C_01 rex says woof",
+    "G2C_02 fetch rex ball",
+    "G2C_03 fetched ball! true"
+   ],
+   "lua_contains": [
+    "print(\"G2C_02 fetch\", \"rex\", \"ball\")",
+    "print(\"G2C_01\", \"rex\", \"says\", \"woof\")"
+   ],
+   "lua_not_contains": [
+    "could not render"
+   ],
+   "kind": "surface",
+   "group": "metatable",
+   "notes": "E2 #24: class inheritance (Dog.new re-metatables an Animal): the class table with a method body renders (its body marker goes with the table's binding), no 'could not render', the method's print kept.",
+   "lua_not_regex": [
+    "^-- algorithm: (?!unknown)"
+   ]
+  },
   "s13-crypt-encoding": {
    "flags": [],
    "flags_exact": true,

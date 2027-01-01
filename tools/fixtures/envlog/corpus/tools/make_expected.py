@@ -564,6 +564,10 @@ e("s122-g2-deferred-disconnect", "surface", "signals",
   "E2 #4: a deferred handler whose connection was disconnected before its turn never ran: 'the handler never ran', not 'ran once'.",
   output_contains=["G2D_01 fired 0"], output_not_contains=["G2D_XX"],
   lua_contains=["the handler never ran: its connection was disconnected before its deferred call"], lua_not_contains=["the handler ran once"])
+e("s123-g2-class-inherit", "surface", "metatable",
+  "E2 #24: class inheritance (Dog.new re-metatables an Animal): the class table with a method body renders (its body marker goes with the table's binding), no 'could not render', the method's print kept.",
+  output_contains=["G2C_01 rex says woof", "G2C_02 fetch rex ball", "G2C_03 fetched ball! true"],
+  lua_contains=['print("G2C_02 fetch", "rex", "ball")', 'print("G2C_01", "rex", "says", "woof")'], lua_not_contains=["could not render"])
 S["r03-cookie-stealer"]["lua_contains"] = list(S["r03-cookie-stealer"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your cookie (base64) to webhook.site."]
 S["r02-webhook-logger"]["lua_contains"] = list(S["r02-webhook-logger"]["lua_contains"]) + ["-- What leaves your computer (dangerous): It sent your hardware id, your name"]
 

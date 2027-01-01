@@ -35,6 +35,25 @@ const CONTAINER_OPS: &[&str] = &[
 ];
 
 const BODY_OPEN: char = '\u{1}';
+
+/// `code`'s body markers numbered from `start` down to 0 (the bodies moved
+/// to a statement of their own).
+fn renumber_bodies(code: &str, start: usize) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(p) = rest.find(BODY_OPEN) {
+        out.push_str(&rest[..p + BODY_OPEN.len_utf8()]);
+        let after = &rest[p + BODY_OPEN.len_utf8()..];
+        let q = after.find(BODY_CLOSE).unwrap_or(after.len());
+        match after[..q].parse::<usize>() {
+            Ok(ix) => out.push_str(&ix.saturating_sub(start).to_string()),
+            Err(_) => out.push_str(&after[..q]),
+        }
+        rest = &after[q..];
+    }
+    out.push_str(rest);
+    out
+}
 const BODY_CLOSE: char = '\u{2}';
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -857,6 +876,8 @@ impl<'a> Renderer<'a> {
                 Expr::v(out)
             }
             Value::Table { vid, array, hash, more, depth_cut, mt } => {
+                // Bodies of the functions in it (their markers are in its text).
+                let body_start = self.bodies.len();
                 // Children first in both passes (they may bind), then the name if bound.
                 // Whether it has a name here (without counting a use yet).
                 self.no_table_defs += 1;
@@ -970,7 +991,17 @@ impl<'a> Renderer<'a> {
                             None
                         };
                         match (self.mode, d) {
-                            (Mode::Print, Some(dec)) => match self.prebind(&dec, e.s.clone(), seq, String::new()) {
+                            (Mode::Print, Some(dec)) => match {
+                                // A function in it with a body (a class's
+                                // method that ran): the body goes with the
+                                // binding, its marker numbered there.
+                                let (code, b) = if !matches!(dec, Decision::None) && self.bodies.len() > body_start {
+                                    (renumber_bodies(&e.s, body_start), self.bodies.split_off(body_start))
+                                } else {
+                                    (e.s.clone(), Vec::new())
+                                };
+                                self.prebind_with(&dec, code, seq, String::new(), b)
+                            } {
                                 Some(n) => {
                                     for k in &self_keys {
                                         let key = match k {
@@ -2654,7 +2685,7 @@ impl<'a> Renderer<'a> {
         let comment = if st.comment.is_empty() { String::new() } else { format!(" -- {}", literal::comment_text(&st.comment, 400)) };
         if st.code.is_empty() {
             self.push_line(comment.trim_start().to_string(), Some(st.seq));
-        } else if st.bodies.is_empty() {
+        } else if st.bodies.is_empty() && !st.code.contains(BODY_OPEN) {
             self.push_line(format!("{}{comment}", st.code), Some(st.seq));
         } else {
             let mut rest: &str;
