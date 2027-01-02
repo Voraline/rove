@@ -184,7 +184,7 @@ struct ReconWords
         p = q;
         cap = c;
     }
-    __attribute__((always_inline)) inline void push_back(uint64_t v)
+    LUAU_FORCEINLINE void push_back(uint64_t v)
     {
         if (LUAU_UNLIKELY(n == cap))
             grow(n + 1);
