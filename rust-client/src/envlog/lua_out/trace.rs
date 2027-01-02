@@ -55,6 +55,7 @@ pub(crate) fn call_text(c: &CryptoLog, call: &TraceCall, names: &mut Namer) -> S
     let ret = |names: &mut Namer| -> String {
         match (&call.ret, call.status) {
             (Some(r), _) if !r.is_empty() => format!(" --> {}", r.iter().map(|v| names.val(v)).collect::<Vec<_>>().join(", ")),
+            (_, CallStatus::Ok) if call.unused && call.kind == TraceKind::Script => " (results not used)".into(),
             (_, CallStatus::Ok) => String::new(),
             (_, CallStatus::Errored) => " --> error".into(),
             (_, CallStatus::Open) => " (still running when the log ended)".into(),
@@ -259,6 +260,8 @@ fn thousands(n: u64) -> String {
 /// The `===== crypto =====` section (without the `-- `).
 pub(crate) fn section(c: &CryptoLog) -> Vec<String> {
     let mut v = vec!["===== crypto =====".to_string()];
+    // envdeep: trace "deep"'s report first (what it traced, folded and rebuilt, in what time).
+    v.extend(c.recon_report.iter().cloned());
     v.push(format!(
         "Data trace ({} mode): {} of {} data calls kept in full above (each line's first calls, in order, with values); the rest are counted per line below.",
         c.trace,
@@ -334,7 +337,9 @@ pub(crate) fn section(c: &CryptoLog) -> Vec<String> {
     let mut busy: Vec<&TraceSite> = c.sites.iter().filter(|s| s.n > s.full && s.kind != TraceKind::Script).collect();
     busy.sort_by(|a, b| b.n.cmp(&a.n).then(a.line.cmp(&b.line)));
     if !busy.is_empty() {
-        v.push("busy lines (past the budget: counted, the last calls kept):".into());
+        // Past 4,096 calls a line's operand counts and last calls sample every 16th call
+        // (vm_envlog_tap.h kTapSat); counts, ranges and shift amounts stay exact.
+        v.push("busy lines (past the budget: counted, the last calls kept; past 4,096 calls a line's operands and last calls are every 16th call's):".into());
     }
     let mut names = Namer::new();
     for s in busy.iter().take(48) {

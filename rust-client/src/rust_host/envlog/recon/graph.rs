@@ -4,7 +4,7 @@
 //! upvalue or table slot it came through, never by an equal number). A read
 //! whose shadow does not hold the value the VM saw becomes a leaf with that
 //! value: provenance never claims a value the script did not have.
-use std::collections::HashMap;
+use super::HashMap;
 
 pub type NodeId = u32;
 pub const NONE: u32 = u32::MAX;
@@ -156,6 +156,12 @@ pub struct Frame {
     pub last: NodeId,
     pub pc0: u32,
     pub unwound: bool,
+    /// envdeep: ops of it the trace followed without recording them (a loop that repeated
+    /// itself was skipped; LSKIP / LRESUME), and their iterations. A frame with holes is not
+    /// rebuilt as checked (what the skipped iterations computed is not in the graph).
+    pub holes: u64,
+    pub hole_iters: u64,
+    pub skips: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -186,8 +192,10 @@ pub struct Graph {
     pub strs: HashMap<u32, (Vec<u8>, usize)>,
     pub protos: HashMap<u32, ProtoDesc>,
     pub fns: HashMap<u32, FnDesc>,
-    /// Table id -> its contents when the trace first used it (None: too big).
-    pub snaps: HashMap<u32, Option<Vec<(Val, Val)>>>,
+    /// Table id -> its snapshots in order: (the node count when it was taken, its contents;
+    /// None: too big). The engine takes one when the trace first uses a table, and again
+    /// after code it did not trace wrote it (or a call taken back out of the trace did).
+    pub snaps: HashMap<u32, Vec<(NodeId, Option<Vec<(Val, Val)>>)>>,
     /// Builtin / C function names by name id.
     pub names: Vec<String>,
     name_ids: HashMap<String, u32>,
@@ -205,6 +213,10 @@ pub struct Graph {
     pub backs: HashMap<u32, Vec<(u32, u32)>>,
     pub cut: bool,
     pub ops: u64,
+    /// Regions the engine stopped alone (RCUT): (root frame, or NONE when its records were
+    /// rolled back out of the stream; root proto id; why: 1 its op budget, 2 plumbing, 3 the run's memory full, 4 the stream grew by a quarter of what was free while it was open, 5 (envdeep) a folded loop ran past its fold budget; ops it
+    /// had traced). Their open frames were unwound.
+    pub rcuts: Vec<(u32, u32, u8, u64)>,
     // replay state
     serial_frame: HashMap<u32, u32>,
     frame_open: Vec<bool>,
@@ -395,6 +407,10 @@ impl Graph {
         self.name_ids.insert(s.to_string(), i);
         i
     }
+    /// An object's address in the run (envdeep: the same in every window of a deep trace).
+    pub fn obj_ptr(&self, obj: u32) -> Option<u64> {
+        self.objptr.get(obj as usize).copied()
+    }
     pub fn fn_name(&self, obj: u32) -> Option<&str> {
         let ptr = *self.objptr.get(obj as usize)?;
         self.cnames.get(&ptr).map(String::as_str)
@@ -528,6 +544,12 @@ impl Graph {
     /// Replays the stream.
     pub fn build(&mut self, w: &[u64]) {
         self.prepass(w);
+        self.feed(w);
+    }
+
+    /// Replays whole records (envdeep: a spilled stream is fed chunk by chunk, after its strings
+    /// and protos were read by `prepass` over all of it).
+    pub fn feed(&mut self, w: &[u64]) {
         let mut r = Rd { w, i: 0 };
         let mut steps = 0u32;
         while r.i < w.len() {
@@ -562,8 +584,9 @@ impl Graph {
                     let ptr = r.next();
                     let _mt = r.next();
                     let tid = self.obj(ptr);
+                    let pos = self.nodes.len() as NodeId;
                     if n == u32::MAX {
-                        self.snaps.insert(tid, None);
+                        self.snaps.entry(tid).or_default().push((pos, None));
                     } else {
                         let mut v = Vec::with_capacity(n as usize);
                         for _ in 0..n {
@@ -571,7 +594,7 @@ impl Graph {
                             let x = self.val(&mut r);
                             v.push((k, x));
                         }
-                        self.snaps.entry(tid).or_insert(Some(v));
+                        self.snaps.entry(tid).or_default().push((pos, Some(v)));
                     }
                 }
                 7 => {
@@ -616,6 +639,47 @@ impl Graph {
                         }
                     }
                 }
+                14 => {
+                    let s = r.next() as u32;
+                    let ops = r.next();
+                    let proto = r.next() as u32;
+                    let rolled = (w0 >> 16) & 1 != 0;
+                    let f = if rolled { NONE } else { self.serial_frame.get(&s).copied().unwrap_or(NONE) };
+                    self.rcuts.push((f, proto, ((w0 >> 8) & 0xff) as u8, ops));
+                }
+                15 => {
+                    // LSKIP: the frame's loop repeated itself; what follows of it is not recorded.
+                    let s = (r.next() & 0xffff_ffff) as u32;
+                    if let Some(&f) = self.serial_frame.get(&s) {
+                        self.frames[f as usize].skips += 1;
+                        self.frames[f as usize].holes += 1;
+                    }
+                }
+                16 => {
+                    // LRESUME: its registers and the upvalues it wrote are unknown again.
+                    let s = r.next() as u32;
+                    let ops = r.next();
+                    let iters = r.next();
+                    let nloc = ((w0 >> 8) & 0xff) as usize;
+                    let over = (w0 >> 16) & 1 != 0;
+                    let locs: Vec<u64> = (0..nloc).map(|_| r.next()).collect();
+                    if let Some(&f) = self.serial_frame.get(&s) {
+                        let base = self.frames[f as usize].base;
+                        self.frames[f as usize].holes += ops;
+                        self.frames[f as usize].hole_iters += iters;
+                        for k in 0..256u64 {
+                            self.shadow.remove(&base.wrapping_add(16 * k));
+                        }
+                    }
+                    if over {
+                        self.shadow.clear();
+                    } else {
+                        for l in locs {
+                            self.shadow.remove(&l);
+                        }
+                    }
+                }
+                17 => {}
                 13 => {
                     let old = r.next();
                     let new = r.next();
@@ -624,6 +688,12 @@ impl Graph {
                     for (a, n) in moved {
                         self.shadow.remove(&a);
                         self.shadow.insert(a - old + new, n);
+                    }
+                    // (an open upvalue lives in the stack: its location moved too)
+                    let locs: Vec<(u64, u32)> = self.loc_ids.iter().filter(|(a, _)| **a >= old && **a < old + size).map(|(a, l)| (*a, *l)).collect();
+                    for (a, l) in locs {
+                        self.loc_ids.remove(&a);
+                        self.loc_ids.insert(a - old + new, l);
                     }
                     for f in self.frames.iter_mut() {
                         if f.base >= old && f.base < old + size {
@@ -637,7 +707,7 @@ impl Graph {
         // Frames still open: their guards' outcomes are unknown (2).
     }
 
-    fn prepass(&mut self, w: &[u64]) {
+    pub fn prepass(&mut self, w: &[u64]) {
         let mut r = Rd { w, i: 0 };
         while r.i < w.len() {
             let w0 = r.next();
@@ -718,6 +788,10 @@ impl Graph {
                 11 => r.i += 1,
                 12 => r.i += 2,
                 13 => r.i += 3,
+                14 => r.i += 3,
+                15 => r.i += 1,
+                16 => r.i += 3 + nv,
+                17 => {}
                 _ => break,
             }
         }
@@ -763,6 +837,9 @@ impl Graph {
             last: NONE,
             pc0,
             unwound: false,
+            holes: 0,
+            hole_iters: 0,
+            skips: 0,
         });
         self.frame_open.push(true);
         self.serial_frame.insert(serial, fidx);
@@ -1116,7 +1193,7 @@ impl Graph {
                 if t.tt == T_TABLE {
                     let tid = t.bits as u32;
                     self.tshadow.retain(|(k, _), _| *k != tid);
-                    self.snaps.insert(tid, Some(Vec::new()));
+                    self.snaps.insert(tid, vec![(self.nodes.len() as NodeId, Some(Vec::new()))]);
                 }
                 let n = self.add(K::TNew, 0, f, pc, &[], t.bits as u32, 0, t);
                 self.wr_reg(f, a, n);
@@ -1194,7 +1271,9 @@ impl Graph {
                 let gen = self.nodes[p.args[0] as usize].val;
                 let st = self.nodes[p.args[1] as usize].val;
                 let c_iter = gen.tt == T_FN && self.fns.get(&(gen.bits as u32)).is_some_and(|d| d.is_c);
-                let table = if gen.tt == T_TABLE { gen } else if c_iter && st.tt == T_TABLE { st } else { Val::NIL };
+                // (FORGPREP of a table, and FORGPREP_INEXT of ipairs, leave the generator nil and
+                // the table in the state register: the VM's own table walk)
+                let table = if gen.tt == T_TABLE { gen } else if (c_iter || gen.tt == T_NIL) && st.tt == T_TABLE { st } else { Val::NIL };
                 if table.tt == T_TABLE && v.len() >= 2 && v[0].tt != T_NIL {
                     let lid = self.loop_id(f, pc);
                     let k = self.add(K::LoopIdx, 0, f, pc, &[], lid, 0, v[0]);
@@ -1346,7 +1425,7 @@ impl Graph {
                 if let Some(nid) = self.strs.iter().find(|(_, (b, _))| b.as_slice() == b"n").map(|(k, _)| *k) {
                     self.tshadow.insert((tid, Val { tt: T_STR, bits: nid as u64 }), nl);
                 }
-                self.snaps.insert(tid, Some(Vec::new()));
+                self.snaps.insert(tid, vec![(self.nodes.len() as NodeId, Some(Vec::new()))]);
                 n
             } else {
                 self.add(K::Res, 0, f, pc, &[cnode, s], i as u32, 0, *x)

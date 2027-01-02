@@ -2494,6 +2494,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
         if thread.status() == ThreadStatus::Running {
             return Err(mlua::Error::RuntimeError("cannot cancel thread".into()));
         }
+        super::envlog::thread_cancelled(lua, &thread);
         close_thread.call::<()>(thread.clone()).map_err(|error| {
             // A thread that resumed this one ("normal"): same Roblox text.
             if error.to_string().contains("cannot close") {

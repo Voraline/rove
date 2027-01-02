@@ -40,7 +40,9 @@ pub fn tick(state: &mut State, vm: &mut Runtime, emit: Emit<'_>) {
     let _ = state;
     #[cfg(feature = "rust-host")]
     {
-        if !crate::rust_host::envlog::PUSHES_PENDING.load(std::sync::atomic::Ordering::Acquire) {
+        // (envdeep2: also while a deep trace's reconstruction runs: its progress and its end
+        // are polled from the session's thread)
+        if !crate::rust_host::envlog::PUSHES_PENDING.load(std::sync::atomic::Ordering::Acquire) && !crate::rust_host::envlog::RECON_POLL.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         if let Ok(Value::Array(events)) = vm.live_native("envlog_events", &json!({})) {

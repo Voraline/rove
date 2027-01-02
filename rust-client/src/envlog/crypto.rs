@@ -159,6 +159,10 @@ pub struct TraceCall {
     /// A script call's arguments that it changed in place (index, value after the call).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<(u32, TVal)>,
+    /// The script did not keep the results (a statement call): they were
+    /// not recorded, which is not the same as "returned nothing".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -284,6 +288,13 @@ pub struct CryptoLog {
     /// What the reconstruction trace saw (ops, cut), when it ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recon_note: Option<String>,
+    /// envdeep: trace "deep"'s report, lines at the top of the section (what it traced, folded,
+    /// rebuilt, and in what time).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recon_report: Vec<String>,
+    /// "deep" when a normal trace was cut where deep would have gone on (the page offers it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recon_hint: Option<String>,
 }
 
 /// One reconstructed algorithm (envrecon): Lua that reproduces what a script
@@ -307,6 +318,11 @@ pub struct ReconAlg {
     pub ops: u64,
     pub calls: u32,
     pub matched: u32,
+    /// envdeep2: which function it is (its root closure's address, else its proto plus one; 0
+    /// unknown): a deep trace merges its windows' results per function, and names like `fn_L3`
+    /// are not unique.
+    #[serde(skip)]
+    pub key: u64,
 }
 
 /// The constants of one proto (code-order numbers, long strings).
@@ -335,9 +351,12 @@ pub struct EventString {
 pub type BlockFn<'a> = &'a dyn Fn(&[u8], &[u8; 16]) -> Option<([u8; 16], [u8; 16])>;
 
 pub fn hex(b: &[u8]) -> String {
+    // A table, not format! per byte: the data trace hexes every kept string and buffer head.
+    const D: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(b.len() * 2);
     for x in b {
-        s.push_str(&format!("{x:02x}"));
+        s.push(D[(x >> 4) as usize] as char);
+        s.push(D[(x & 15) as usize] as char);
     }
     s
 }
@@ -440,15 +459,17 @@ pub fn val_text(v: &TVal, max: usize) -> String {
                 budget -= t.len();
                 parts.push(if i == 0 && *zero { format!("[0] = {t}") } else { t });
             }
-            let more = (*asize as usize).saturating_sub(arr.len() - *zero as usize);
+            let more = (*asize as usize).saturating_sub(arr.len().wrapping_sub(*zero as usize));
             if more > 0 && parts.last().is_none_or(|p| p != "…") {
                 parts.push(format!("… {more} more"));
             }
             format!("{{{}}}", parts.join(", "))
         }
-        TVal::Func { name, line } => match name {
-            Some(n) => format!("function {n} (line {line})"),
-            None => format!("function (line {line})"),
+        TVal::Func { name, line } => match (name, *line > 0) {
+            (Some(n), true) => format!("function {n} (line {line})"),
+            (Some(n), false) => format!("function {n}"),
+            (None, true) => format!("function (line {line})"),
+            (None, false) => "function".into(),
         },
         TVal::Other { ty } => format!("<{ty}>"),
         TVal::Hidden => "<secret-derived>".into(),
@@ -1846,8 +1867,25 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
         for &i in samples {
             let c = &log.calls[i];
             let args: Vec<String> = c.args.iter().take(4).map(|v| val_text(v, 24)).collect();
-            let ret: Vec<String> = c.ret.iter().flatten().take(3).map(|v| val_text(v, 24)).collect();
-            line.push_str(&format!("; ({}) --> {}", args.join(", "), if ret.is_empty() { "nothing".into() } else { ret.join(", ") }));
+            let all = c.ret.as_ref().map_or(0, |r| r.len());
+            let mut ret: Vec<String> = c.ret.iter().flatten().take(8).map(|v| val_text(v, 24)).collect();
+            if all > ret.len() {
+                ret.push(format!("… {} more", all - ret.len()));
+            }
+            let shown = if !ret.is_empty() {
+                ret.join(", ")
+            } else if c.unused {
+                "(results not used, not recorded)".into()
+            } else {
+                match c.status {
+                    CallStatus::Ok => "nothing".into(),
+                    CallStatus::Errored => "error".into(),
+                    CallStatus::Open => "(still running when the log ended)".into(),
+                    CallStatus::Never => "(thread ended first)".into(),
+                    CallStatus::Lost | CallStatus::Dropped => "(results not seen)".into(),
+                }
+            };
+            line.push_str(&format!("; ({}) --> {shown}", args.join(", ")));
             for (k, v) in c.after.iter().take(2) {
                 line.push_str(&format!(" (argument {} after: {})", k + 1, val_text(v, 24)));
             }
@@ -1918,7 +1956,12 @@ pub fn analyze(log: &mut CryptoLog, protos: &[ProtoConsts], events: &[EventStrin
         }
         let key = (e.len, e.bytes.iter().copied().take(32).collect::<Vec<u8>>());
         if let Some(p) = by_content.get(&key) {
-            sinks.entry(*p).or_default().push(format!("{} (event #{})", e.label, e.seq));
+            let s = format!("{} (event #{})", e.label, e.seq);
+            let v = sinks.entry(*p).or_default();
+            // One event can match twice (two of its arguments carry the value).
+            if !v.contains(&s) {
+                v.push(s);
+            }
         }
     }
     let mut lineage = Vec::new();
@@ -1969,6 +2012,16 @@ fn dedupe(findings: &mut Vec<Finding>) {
 mod tests {
     use super::*;
 
+    /// envteam2 #31: the table hex writes what format!("{:02x}") wrote, for every byte.
+    #[test]
+    fn hex_is_lowercase_two_digits_per_byte() {
+        let all: Vec<u8> = (0..=255u8).collect();
+        let want: String = all.iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(hex(&all), want);
+        assert_eq!(unhex(&hex(&all)), all);
+        assert_eq!(hex(&[]), "");
+    }
+
     fn s(b: &[u8], id: u64) -> TVal {
         TVal::str_bytes(b, id)
     }
@@ -1978,7 +2031,7 @@ mod tests {
     }
 
     fn call(id: u32, parent: Option<u32>, kind: TraceKind, site: u32, args: Vec<TVal>, ret: Vec<TVal>) -> TraceCall {
-        TraceCall { id, parent, kind, site, n: 1, tid: 1, t_us: id as u64, depth: 1, sample: false, cut: false, args, ret: Some(ret), status: CallStatus::Ok, after: Vec::new() }
+        TraceCall { id, parent, kind, site, n: 1, tid: 1, t_us: id as u64, depth: 1, sample: false, cut: false, args, ret: Some(ret), status: CallStatus::Ok, after: Vec::new(), unused: false }
     }
 
     #[test]

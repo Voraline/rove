@@ -97,6 +97,11 @@ typedef struct CallInfo
 // the call returns (ldo.cpp, rove_settle_suspended_calls).
 #define ROVE_CALLINFO_SUSPENDEDCALL (1u << 8)
 
+// Rove env logger: the reconstruction trace does not record this invocation
+// (rust-runtime-sys vm_envlog_recon.h): its ops dispatch as with no trace, but
+// for the ones the trace still follows (returns, upvalue closes).
+#define ROVE_CALLINFO_NORECON (1u << 9)
+
 // Rove: lua_State::rovecalls bits.
 #define ROVE_THREAD_SUSPENDEDCALLS 1 // some frame may carry ROVE_CALLINFO_SUSPENDEDCALL
 #define ROVE_THREAD_PREEMPTED 2      // the last yield was a host preemption

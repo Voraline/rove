@@ -224,7 +224,18 @@ struct State {
     /// Calls touching a secret: they and what they hold are hidden.
     secret: HashSet<u32>,
     kept_bytes: usize,
+    /// envdeep: table elements kept in the rows (deep keeps up to 256 per table argument: past
+    /// ELEMS_CAP in all, the rest show as "more", which bounds deep's memory).
+    kept_elems: usize,
+    /// This drain's strings by address (they are held by the drain's values, so an address is
+    /// one string): the secret scan, hex head and sha256 of a string many calls share (a
+    /// script's payload passed to string.byte / string.sub) are made once. `None`: hidden.
+    strs: HashMap<usize, Option<TVal>>,
 }
+
+/// Table elements a deep data trace keeps in all (about 64 bytes each in memory). A normal
+/// trace never reaches it (its row and element budgets are smaller).
+const ELEMS_CAP: usize = 1_000_000;
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -291,7 +302,7 @@ pub(crate) fn start(lua: &Lua, opts: &Options) {
             }
         }
     }
-    STATE.with(|s| *s.borrow_mut() = Some(State { vm: vm_of(lua), deep, calls: Vec::new(), at: HashMap::new(), secret: HashSet::new(), kept_bytes: 0 }));
+    STATE.with(|s| *s.borrow_mut() = Some(State { vm: vm_of(lua), deep, calls: Vec::new(), at: HashMap::new(), secret: HashSet::new(), kept_bytes: 0, kept_elems: 0, strs: HashMap::new() }));
 }
 
 /// Registers the light closures (name, function).
@@ -312,13 +323,21 @@ fn conv(run: &Run, st: &mut State, items: &[TapItem], pool: &[u8], vals: &[LValu
         LValue::Integer(n) => TVal::num(n as f64),
         LValue::Number(n) => TVal::num(n),
         LValue::String(s) => {
-            let b = s.as_bytes();
-            let hidden = !run.secrets.scan(&b).is_empty() || run.secrets.holds_piece(&b);
-            if hidden {
+            let key = s.to_pointer() as usize;
+            let made = match st.strs.get(&key) {
+                Some(m) => m.clone(),
+                None => {
+                    let b = s.as_bytes();
+                    let hidden = !run.secrets.scan(&b).is_empty() || run.secrets.holds_piece(&b);
+                    let m = (!hidden).then(|| TVal::str_bytes(&b, it.id));
+                    st.strs.insert(key, m.clone());
+                    m
+                }
+            };
+            let Some(mut t) = made else {
                 *secret = true;
-                return TVal::Str { hex: String::new(), len: b.len() as u64, sha256: None, id: it.id, redacted: true, full: Vec::new() };
-            }
-            let mut t = TVal::str_bytes(&b, it.id);
+                return TVal::Str { hex: String::new(), len: s.as_bytes().len() as u64, sha256: None, id: it.id, redacted: true, full: Vec::new() };
+            };
             if let TVal::Str { full, .. } = &mut t {
                 if st.kept_bytes + full.len() > FULL_BYTES {
                     full.clear();
@@ -351,6 +370,12 @@ fn conv(run: &Run, st: &mut State, items: &[TapItem], pool: &[u8], vals: &[LValu
                 if k == 0 && items.get(j).is_some_and(|x| x.asize == u32::MAX) {
                     zero = true;
                 }
+                if st.deep && st.kept_elems >= ELEMS_CAP {
+                    // (deep's budget of kept elements is used: the rest of this table is "more")
+                    k += 1;
+                    continue;
+                }
+                st.kept_elems += 1;
                 arr.push(conv(run, st, items, pool, vals, j, secret));
                 k += 1;
             }
@@ -367,7 +392,10 @@ fn conv(run: &Run, st: &mut State, items: &[TapItem], pool: &[u8], vals: &[LValu
         }
         LValue::Function(f) => {
             let ptr = f.to_pointer() as usize;
-            TVal::Func { name: run.names.get(&ptr).map(|n| n.name.clone()), line: -1 }
+            // Where it was defined (a closure's line; -1 for a C function).
+            let info = f.info();
+            let line = if info.what == "C" { -1 } else { info.line_defined.map_or(-1, |l| l as i32) };
+            TVal::Func { name: run.names.get(&ptr).map(|n| n.name.clone()), line }
         }
         other => TVal::Other { ty: other.type_name().to_string() },
     }
@@ -434,6 +462,7 @@ pub(crate) fn drain(lua: &Lua, run: &mut Run) {
     unsafe {
         let _ = lua.exec_raw::<()>((), |state| rove_envlog_tap_clear(state));
     }
+    st.strs.clear();
     for r in &rows {
         let mut secret = false;
         let args = values(run, &mut st, &items, &pool, &vals, r.a0, r.na, &mut secret);
@@ -457,6 +486,7 @@ pub(crate) fn drain(lua: &Lua, run: &mut Run) {
             ret: None,
             status: if kind == TraceKind::Write { CallStatus::Ok } else { CallStatus::Open },
             after: Vec::new(),
+            unused: false,
         };
         if secret || call.parent.is_some_and(|p| st.secret.contains(&p)) {
             st.secret.insert(r.id);
@@ -481,16 +511,20 @@ pub(crate) fn drain(lua: &Lua, run: &mut Run) {
                 c.after.push((k as u32, v));
             }
         }
-        c.status = status_of(x.status);
+        c.status = status_of(x.status & 0xff);
+        // TS_UNUSED: the call's results were not kept (a statement call:
+        // the VM drops them before the tap could read them).
+        c.unused = x.status & 0x100 != 0;
         if c.status == CallStatus::Dropped {
             c.ret = None;
-        } else if x.status == 1 {
+        } else if x.status & 0xff == 1 {
             c.ret = Some(ret);
         }
         if secret {
             st.secret.insert(x.id);
         }
     }
+    st.strs.clear();
     STATE.with(|s| *s.borrow_mut() = Some(st));
 }
 
@@ -737,6 +771,8 @@ pub(crate) fn finish(lua: &Lua, run: &mut Run) {
         counted,
         recon: Vec::new(),
         recon_note: None,
+        recon_report: Vec::new(),
+        recon_hint: None,
     };
     // Strings the logged events carried (the lineage's ends).
     let mut events: Vec<EventString> = Vec::new();
@@ -767,10 +803,14 @@ pub(crate) fn finish(lua: &Lua, run: &mut Run) {
     let names: HashMap<usize, String> = run.names.iter().map(|(k, v)| (*k, v.name.clone())).collect();
     let secrets = &run.secrets;
     let secret = |b: &[u8]| !secrets.scan(b).is_empty() || secrets.holds_piece(b);
-    let (recon, note) = super::recon::finish(lua, &names, &secret);
+    let left = (run.started + std::time::Duration::from_secs(run.max_seconds)).saturating_duration_since(std::time::Instant::now());
+    let (recon, note, report, hint) = super::recon::finish(lua, &names, &secret, left);
     log.recon = recon;
     log.recon_note = note;
-    if log.total == 0 && log.buffers.is_empty() && log.findings.is_empty() && log.counted.is_empty() && log.recon.is_empty() {
+    log.recon_report = report;
+    log.recon_hint = hint;
+    // (envdeep2: a deep trace still rebuilding on its own thread fills its part in later)
+    if log.total == 0 && log.buffers.is_empty() && log.findings.is_empty() && log.counted.is_empty() && log.recon.is_empty() && !super::recon::job_pending(&run.opts.run) {
         // Nothing went through the data trace: no section, no summary field.
         return;
     }
@@ -793,6 +833,19 @@ pub(crate) fn take_report(run: &str) -> Option<Box<CryptoLog>> {
 
 /// The summary's optional `crypto` field.
 pub(crate) fn summary(log: &CryptoLog) -> serde_json::Value {
+    let mut v = summary_base(log);
+    if let Some(o) = v.as_object_mut() {
+        if !log.recon_report.is_empty() {
+            o.insert("report".into(), serde_json::json!(log.recon_report));
+        }
+        if let Some(h) = &log.recon_hint {
+            o.insert("hint".into(), serde_json::json!(h));
+        }
+    }
+    v
+}
+
+fn summary_base(log: &CryptoLog) -> serde_json::Value {
     serde_json::json!({
         "trace": log.trace,
         "algorithms": log.findings.iter().map(|f| f.algorithm.clone()).collect::<Vec<_>>(),

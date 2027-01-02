@@ -49,6 +49,8 @@ SPEC = {
                      "word": (2, S('"abcdefgh", 1', '"abcdefgh", 5', '"\\255\\255\\255\\255", 1')),
                      "encrypt": (1, S('"x"', '"12345678"', '"attack at dawn!"', '"a much longer message, 3 blocks"'))}},
  "r04-xtea": {"fns": {"xtea": (2, S("0, 0", "1, 2", "0xFFFFFFFF, 0x80000000", "0x41424344, 0x45464748"))}},
+ "r15-budget-loader": {"fns": {"rc4": (2, S('"Key", "Plaintext"', '"a", "hello world, longer data 1234567890"', '"0123456789abcdef0123456789abcdef", "x"', '"Secret", ""')),
+                               "xtea": (2, S("0, 0", "1, 2", "0xFFFFFFFF, 0x80000000", "0x41424344, 0x45464748"))}},
  "r05-toy-spn": {"fns": {"encrypt": (2, S('"spn test", "k3y!"', '"hello", "abc"', '"abcdefghijkl", "longerkey123"', '"z", "q"')),
                          "round_keys": (1, S('"k3y!"', '"ab"')),
                          "spn_block": (2, S('{1, 2, 3, 4}, round_keys("k3y!")', '{255, 0, 255, 0}, round_keys("zz")'))}},
@@ -80,6 +82,21 @@ SPEC.update({
  # the shuffled table: the log keeps only some of the 255 draws, so the original gets the table the block holds
  "r14-subst": {"random": True, "post_table": "perm", "fns": {
     "substitute": (1, S('"abc"', '"\\0\\255\\128 hello"', '""', 'string.rep("q", 50)'))}},
+})
+
+# G3 (1 Jan): the base64 bit helpers (gsub callbacks, so the original's code is written out here) and
+# the widened set (ChaCha20, SHA-256/HMAC, MD5, CRC-32, XXTEA).
+_B8 = 'function(c) local r, b = "", string.byte(c) for i = 8, 1, -1 do r = r .. (b % 2 ^ i - b % 2 ^ (i - 1) > 0 and "1" or "0") end return r end'
+_B6 = 'function(x) if x == "=" then return "" end local r, f = "", (ALPHA:find(x, 1, true) - 1) for i = 6, 1, -1 do r = r .. (f % 2 ^ i - f % 2 ^ (i - 1) > 0 and "1" or "0") end return r end'
+SPEC.update({
+ "r07-custom-b64": {"fns": {"bits8": (1, _B8, S('"A"', '"\\0"', '"\\255"', '"z"')), "bits6": (1, _B6, S('"a"', '"="', '"-"', '"Z"', '"9"'))}},
+ "r16-chacha20": {"fns": {"le32": (2, S('"abcdefgh", 1', '"abcdefgh", 5', '"\\255\\255\\255\\255", 1'))}},
+ "r17-sha256-hmac": {"fns": {"sha256": (1, S('""', '"hello"', 'string.rep("a", 100)')), "preprocess": (1, S('""', '"abc"', 'string.rep("x", 70)')),
+                             "hmac": (2, S('"k", "m"', 'string.rep("K", 80), "message"'))}},
+ "r18-md5": {"fns": {"md5": (1, S('""', '"a"', 'string.rep("b", 100)'))}},
+ "r19-crc32": {"fns": {"crc32": (1, S('""', '"a"', '"hello world"', 'string.rep("\\255", 40)'))}},
+ "r20-xxtea": {"fns": {"encrypt": (2, S('{1, 2}, {1, 2, 3, 4}', '{0xFFFFFFFF, 0, 5}, {9, 8, 7, 6}', '{7, 7, 7, 7, 7}, {0, 0, 0, 0}')),
+                       "toWords": (1, S('"abcdefgh"', '"xyz"')), "fromWords": (1, S('{1, 2}', '{4294967295}'))}},
 })
 
 _D = "function(t) local o = {} for i = 1, #t do o[i] = string.char(bit32.bxor(t[i], (90 + i - 1) % 256)) end return table.concat(o) end"
@@ -132,6 +149,7 @@ def ref_program(spec, src, randoms, calls):
     if randoms is not None:
         pre = "local __rv = {%s}; local __ri = 0; local __mr = math.random\nmath = setmetatable({random = function(...) __ri += 1; if __rv[__ri] ~= nil then return __rv[__ri] end return __mr(...) end}, {__index = math})\n" % ",".join(map(str, randoms))
     pre += "setclipboard = function() end\n"
+    pre += "game = game or {PlaceId = 0}; request = request or function() return {} end; writefile = writefile or function() end\n"
     body = src.replace("\r", "")
     return pre + SER + body + "\n" + calls
 

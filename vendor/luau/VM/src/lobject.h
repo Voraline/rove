@@ -380,6 +380,7 @@ enum ProtoExecFlag
     PEF_HOOK_FORWARD = 1 << 2, // forwarding stub preserves target signature in hook_numparams / PEF_HOOK_VARARG
     PEF_HOOK_VARARG = 1 << 3,  // original hooked prototype was variadic
     PEF_ROVE_ENVLOG = 1 << 4,  // Rove: code of the env-log run's script (its root tree and the chunks its threads load)
+    PEF_HOOK_SCRIPT = 1 << 5,  // Rove: a forwarding stub (PEF_HOOK_FORWARD) of an env-log script function (read by the env logger only)
 };
 
 /*

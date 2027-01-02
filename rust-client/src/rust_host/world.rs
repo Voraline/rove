@@ -8703,6 +8703,11 @@ pub fn set_property(
     key: &str,
     value: Json,
 ) -> mlua::Result<()> {
+    if matches!(key, "Parent" | "Name") {
+        if let Ok(world) = ctx.try_borrow() {
+            super::envlog::note_hierarchy(lua, &world, id);
+        }
+    }
     let previous_load = if matches!(key,"ImageContent" | "Image")
         && matches!(ctx.borrow().nodes.class_name(id),Some("ImageLabel" | "ImageButton"))
     {

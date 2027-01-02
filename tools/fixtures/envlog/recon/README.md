@@ -23,4 +23,21 @@ not, the structure / algorithm substrings, the checked Feistel inverse). The uni
 same inputs (math.random patched to the recorded draws); a verified block that does not generalise
 fails it. r11-r14 (ARX with rotates, a 16-round Feistel incl. its mkvm form, an xorshift32
 keystream, a shuffled substitution table) were written by the review without looking at the lifter.
+`r15-budget-loader` (envbudget, 31 Dec): the owner's 11,982,989-op LuaAuth run in small: a loader unpacks a
+payload in one call of several million ops (an adaptive bit decoder called ~150,000 times) before RC4 and
+XTEA run. Under one run-wide trace budget nothing after the loader was rebuilt; with per-call budgets the
+loader is cut alone (the log says so) and both ciphers are rebuilt and verified in all three forms.
 Baseline (crypto build efee5bda5): every variant prints the same outputs as its plain form.
+`<name>-PVmify.luau` / `<name>-PMedium.luau` (envdeep, 1 Jan): the plain scripts r00-r13 built by the open-source
+Prometheus obfuscator (MIT) with its `Vmify` and `Medium` presets: one interpreter VM around the whole script,
+every function a closure of it (the generic VM case; nothing in the lifter knows Prometheus). expected.json
+variants `pvmify` / `pmedium` hold what trace deep's reconstruction reaches on them (unit test recon_files with
+ROVE_RECON_EXTRA='{"trace":"deep"}' ROVE_RECON_MS=60000): 17 of 26 rebuild a verified function (the plain
+form's algorithm named in 7). A normal trace rebuilds 2-4 of them (descend-on-reject and the vmflow retry are
+deep only).
+`r16-chacha20`, `r17-sha256-hmac`, `r18-md5`, `r19-crc32`, `r20-xxtea` (G3, 1 Jan): envcrypto's c04 c05 c06 c07 c09 in the
+plain, one line and vm forms. Each is named (ChaCha20 by its "expand 32-byte k" words or its quarter round, SHA-256 by K /
+the initial hash, HMAC by its pads or the nested hash call, MD5 by its sine table, CRC-32 by the reflected polynomial or
+its table, XXTEA by the delta with its MX shifts). What is verified generalises (gencheck.py); a block whose loop over
+the data is written out (SHA-256/MD5 over one recorded block, XXTEA's rounds, ChaCha20's blocks, CRC-32's per-byte
+index table) is partial. expected.json `verified_fns` / `partial_fns` pin that per block.

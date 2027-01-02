@@ -9,7 +9,8 @@ fails = 0; total = 0
 for name, e in exp.items():
     if name.startswith("_"): continue
     for v in e["variants"]:
-        base = {"plain": name, "1l": name + "-1l", "vm": name + "-vm", "mkvm": "r-%s-mkvm" % short.get(name, "?")}[v]
+        base = {"plain": name, "1l": name + "-1l", "vm": name + "-vm", "mkvm": "r-%s-mkvm" % short.get(name, "?"),
+                "pvmify": name + "-PVmify", "pmedium": name + "-PMedium"}[v]
         rp = os.path.join(out, base + ".recon"); lp = os.path.join(out, base + ".lua")
         wp = os.path.join(out, base, "envlog.lua")
         if os.path.exists(rp):
@@ -17,7 +18,7 @@ for name, e in exp.items():
         elif os.path.exists(wp):
             log = open(wp, errors="replace").read(); lines = []
             for l in log.splitlines():
-                m = re.match(r"-- ===== reconstructed algorithm \d+ of \d+: (.*) =====$", l)
+                m = re.match(r"-- ===== reconstructed algorithm \d+ of \d+: (.*?)(?: =====|\u2026)$", l)  # a long heading is cut with "…"
                 if m: lines.append("== " + m.group(1)); continue
                 for pre in ("structure:", "partial:", "inverse:"):
                     if l.startswith("-- " + pre): lines.append(l[3:])
@@ -31,14 +32,26 @@ for name, e in exp.items():
         probs = []
         if v in e.get("verify", []) and not verified: probs.append("not verified")
         if v in e.get("no_verify", []) and verified: probs.append("verified but must not be: " + verified[0])
+        # per function (block name as written): verified_fns must each have a verified block,
+        # partial_fns none (a block that does not hold for every input must not say verified)
+        status = {}
+        for h in heads:
+            m = re.match(r"== (\S+) \((\w+)", h)
+            if m: status.setdefault(m.group(1), set()).add(m.group(2))
+        for f in e.get(v + "_verified_fns", e.get("verified_fns", [])):
+            if "verified" not in status.get(f, set()): probs.append("%s not verified" % f)
+        for f in e.get(v + "_partial_fns", e.get("partial_fns", [])):
+            if "verified" in status.get(f, set()): probs.append("%s verified but must not be" % f)
         for k in ("alg", "structure", "captured"):
             for sub in e.get(v + "_" + k, e.get(k, [])):
                 if sub not in text: probs.append("%s missing %r" % (k, sub))
         for sub in e.get(v + "_absent", e.get("absent", [])):
             if sub in text: probs.append("must not say %r" % sub)
-        for sub in e.get("also", []):
+        for sub in e.get(v + "_log_absent", e.get("log_absent", [])):
+            if sub in r or sub in log: probs.append("log must not say %r" % sub)
+        for sub in e.get(v + "_also", e.get("also", [])):
             if sub not in log: probs.append("log missing %r" % sub)
-        if e.get("inverse") and "recovers the inputs" not in r: probs.append("no checked inverse")
+        if e.get(v + "_inverse", e.get("inverse")) and "recovers the inputs" not in r: probs.append("no checked inverse")
         total += 1
         if probs: fails += 1
         print(("FAIL " if probs else "ok   ") + base + ("  " + "; ".join(probs) if probs else "") + "  [" + ", ".join(h.split(" (")[0][3:] + "=" + h.split(" (")[1].split(":")[0] for h in heads) + "]")

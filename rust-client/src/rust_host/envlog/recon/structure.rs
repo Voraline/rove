@@ -1,6 +1,6 @@
 //! Names for what was rebuilt: the structure (Feistel network, rounds,
 //! carried state, key schedule, S-box) and known algorithms (RC4, TEA, XTEA,
-//! LCG, base64, AES), read off the lifted statements, the rolled loops and
+//! XXTEA, LCG, base64, AES, ChaCha20, SHA-256/HMAC, MD5, CRC-32), read off the lifted statements, the rolled loops and
 //! the written code.
 use super::emit::FnText;
 use super::graph::{Graph, Val, T_NUM, T_STR};
@@ -181,8 +181,72 @@ pub fn describe(g: &Graph, fns_lf: &[(String, Lifted, Rolled)], _loops: &[(Strin
         }
     }
 
+    // Known constants (a hash's round constants, a cipher's "expand 32-byte k", a CRC polynomial):
+    // in the code, a captured table or a constant table.
+    let hasv = |x: f64| has(x) || tables.iter().any(|(_, v)| v.contains(&x)) || consts.iter().any(|v| v.contains(&x));
+    let rot_by = |n: u32| joined.contains("bit32.lrotate(") && joined.contains(&format!(", {n})"));
+    // ChaCha20 / Salsa20: the "expand 32-byte k" words.
+    let sigma = [1634760805.0, 857760878.0, 2036477234.0, 1797285236.0];
+    let chacha_qr = [16, 12, 8, 7].iter().all(|n| rot_by(*n)) && joined.contains("bit32.bxor(");
+    if !sigma.iter().all(|x| hasv(*x)) && chacha_qr {
+        // (the block function that holds the constants was not rebuilt: its quarter round was)
+        out.push("algorithm: the ChaCha20 quarter round: a += b; d ^= a; d <<<= 16; c += d; b ^= c; b <<<= 12; a += b; d ^= a; d <<<= 8; c += d; b ^= c; b <<<= 7 (32-bit words)".into());
+        named = true;
+    } else if sigma.iter().all(|x| hasv(*x)) {
+        let chacha = chacha_qr;
+        let salsa = [7, 9, 13, 18].iter().all(|n| rot_by(*n));
+        let dr = fns_lf.iter().flat_map(|(_, lf, rl)| rl.loops.iter().map(move |l| rounds_of(lf, l))).filter(|c| *c == 4 || *c == 6 || *c == 10).max();
+        let rounds = dr.map(|d| format!(", {} rounds ({d} double rounds)", d * 2)).unwrap_or_default();
+        if salsa && !chacha {
+            out.push(format!("algorithm: Salsa20{rounds}: the state starts with the \"expand 32-byte k\" words 0x61707865 0x3320646e 0x79622d32 0x6b206574, quarter rounds rotate by 7, 9, 13, 18; the keystream XORs the data"));
+        } else {
+            out.push(format!(
+                "algorithm: ChaCha20{rounds}: the state starts with the \"expand 32-byte k\" words 0x61707865 0x3320646e 0x79622d32 0x6b206574, then key, counter and nonce words{}; the keystream XORs the data (a stream cipher)",
+                if chacha { "; quarter round a += b, d ^= a, d <<<= 16; c += d, b ^= c, b <<<= 12; (8, 7)" } else { "" }
+            ));
+        }
+        named = true;
+    }
+    // SHA-256 (its K table or initial hash), with HMAC's pads around it.
+    let sha256 = hasv(1116352408.0) && hasv(1899447441.0) || hasv(1779033703.0) && hasv(3144134277.0);
+    if sha256 {
+        let rounds = fns_lf.iter().flat_map(|(_, lf, rl)| rl.loops.iter().map(move |l| rounds_of(lf, l))).any(|c| c == 64);
+        out.push(format!(
+            "algorithm: SHA-256 (the round constants K 0x428a2f98 0x71374491 ... / the initial hash 0x6a09e667 0xbb67ae85 ...{}; message padded to 64-byte blocks, 8 working words)",
+            if rounds { ", 64 rounds a block" } else { "" }
+        ));
+        // HMAC: the pads' constants, or the hash called on its own result after a prefix
+        // (`sha256(opad .. sha256(ipad .. msg))`, the pads made where the log cannot see).
+        let nested = fns_lf.iter().any(|(h, _, _)| joined.lines().any(|l| l.matches(&format!("{h}(")).count() >= 2 && l.contains(&format!(" .. {h}("))));
+        if hasv(54.0) && hasv(92.0) && joined.contains("bit32.bxor(") || nested {
+            out.push("algorithm: HMAC: the hash of (key XOR 0x5c) .. hash((key XOR 0x36) .. message)".into());
+        }
+        named = true;
+    }
+    // MD5: its sine table (T[1] 0xd76aa478) with the initial words 0x67452301 0xefcdab89.
+    if hasv(3614090360.0) && hasv(3905402710.0) || hasv(1732584193.0) && hasv(4023233417.0) && hasv(2562383102.0) && !hasv(3285377520.0) {
+        out.push("algorithm: MD5 (the sine table T 0xd76aa478 0xe8c7b756 ..., initial words 0x67452301 0xefcdab89 0x98badcfe 0x10325476; 64 steps a 64-byte block, little-endian)".into());
+        named = true;
+    }
+    // CRC-32: the reflected polynomial, or its table (T[1] 0x77073096).
+    if hasv(3988292384.0) || tables.iter().any(|(_, v)| v.len() >= 256 && v.get(1) == Some(&1996959894.0) || v.len() >= 256 && v.first() == Some(&1996959894.0)) {
+        let table = tables.iter().any(|(_, v)| v.len() >= 256 && v.contains(&1996959894.0));
+        out.push(format!(
+            "algorithm: CRC-32 (reflected, polynomial 0xEDB88320{}; starts at 0xFFFFFFFF, XORed with 0xFFFFFFFF at the end)",
+            if table { ", table-driven: crc = T[(crc XOR byte) AND 0xFF] XOR (crc >> 8)" } else { "" }
+        ));
+        named = true;
+    }
+    // XXTEA (corrected block TEA): the TEA delta with MX = (z>>5 ^ y<<2) + (y>>3 ^ z<<4) ...
+    let xxtea = (has(2654435769.0) || joined.contains("2654435769")) && joined.contains(", 5)") && joined.contains(", 2)") && joined.contains(", 3)") && joined.contains(", 4)") && joined.contains("bit32.lshift(");
+    if xxtea {
+        let rounds = if has(52.0) || joined.contains("52 //") { "6 + 52 / n cycles" } else { "cycles" };
+        out.push(format!("algorithm: XXTEA (corrected block TEA), delta 0x9E3779B9, {rounds} over the block's 32-bit words; MX = ((z >> 5 XOR y << 2) + (y >> 3 XOR z << 4)) XOR ((sum XOR y) + (k[(p AND 3) XOR e] XOR z))"));
+        named = true;
+    }
+
     // TEA / XTEA.
-    if has(2654435769.0) || joined.contains("2654435769") {
+    if !xxtea && (has(2654435769.0) || joined.contains("2654435769")) {
         let xtea = joined.contains("bit32.band(sum, 3)") || (joined.contains(", 11)") && joined.contains("bit32.band("));
         let rounds = fns_lf.iter().flat_map(|(_, lf, rl)| rl.loops.iter().map(move |l| rounds_of(lf, l))).filter(|c| *c >= 8 && *c <= 64).max().unwrap_or(32);
         if xtea {

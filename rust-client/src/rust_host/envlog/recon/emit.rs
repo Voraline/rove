@@ -2,12 +2,13 @@
 //! debug info where it has some, single-use temporaries inlined, loops with
 //! their index, loop-carried variables updated together at the end of the
 //! body (`left, right = right, bit32.bxor(left, mix(right, round))`).
-use std::collections::{HashMap, HashSet};
+use super::{HashMap, HashSet};
 
 use super::graph::{arith, lop, Graph, NodeId, Val, K, NONE, T_BOOL, T_NIL, T_NUM, T_STR};
 use super::lift::{Ex, Lifted, TabOrigin, SK};
 use super::roll::{Gx, Item, Rolled};
 
+#[derive(Clone)]
 pub struct Names {
     pub tables: HashMap<u32, String>,
     pub states: HashMap<u32, String>,
@@ -16,11 +17,14 @@ pub struct Names {
     pub used: HashSet<String>,
     /// Constant tables made for per-iteration constants (name, values).
     pub consts: Vec<(String, Vec<Val>)>,
+    /// base -> i: base2 .. base{i-1} are all taken (fresh starts there; it counted up from 2
+    /// every time, 72 million tries for a function with 12,000 locals named x).
+    next: HashMap<String, u32>,
 }
 
 impl Names {
     pub fn new() -> Names {
-        let mut used = HashSet::new();
+        let mut used = HashSet::default();
         for k in [
             "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then",
             "true", "until", "while", "continue", "bit32", "string", "table", "math", "buffer", "utf8", "print", "assert", "error", "select", "type",
@@ -28,20 +32,29 @@ impl Names {
         ] {
             used.insert(k.to_string());
         }
-        Names { tables: HashMap::new(), states: HashMap::new(), helpers: Vec::new(), helper_pure: Vec::new(), used, consts: Vec::new() }
+        Names { tables: HashMap::default(), states: HashMap::default(), helpers: Vec::new(), helper_pure: Vec::new(), used, consts: Vec::new(), next: HashMap::default() }
     }
     pub fn fresh(&mut self, base: &str) -> String {
         let base = sanitize(base);
         if self.used.insert(base.clone()) {
             return base;
         }
-        for i in 2.. {
+        let from = self.next.get(&base).copied().unwrap_or(2);
+        for i in from.. {
             let n = format!("{base}{i}");
             if self.used.insert(n.clone()) {
+                self.next.insert(base, i + 1);
                 return n;
             }
         }
         unreachable!()
+    }
+    /// A name is free again (a function's parameters, once it is written): the smallest free
+    /// suffix may now be lower than the hints say.
+    pub fn release(&mut self, n: &str) {
+        if self.used.remove(n) {
+            self.next.clear();
+        }
     }
 }
 
@@ -128,6 +141,7 @@ fn arith_prec(op: u8) -> (u8, bool) {
 }
 
 /// A function's text.
+#[derive(Clone)]
 pub struct FnText {
     pub lines: Vec<String>,
     pub params: Vec<String>,
@@ -143,6 +157,26 @@ pub struct FnText {
     pub loops: Vec<(u32, String)>,
     /// Loop ends guessed from a length (no VM loop to read the limit from).
     pub guesses: Vec<String>,
+    /// The one-way branches as written (their assert lines), for `join`.
+    pub guards: Vec<GuardLine>,
+    /// Loops to a bound from the data that the text cannot extend: a VM numeric for written out
+    /// iteration by iteration (not rolled), or one reading a value recorded per iteration. The
+    /// text holds only for inputs of the recorded sizes (partial).
+    pub unrolled: Vec<String>,
+}
+
+/// A one-way branch's assert in a function's text.
+#[derive(Clone, Debug)]
+pub struct GuardLine {
+    /// Index of its `assert(...)` line in `FnText::lines`.
+    pub line: usize,
+    pub proto: u32,
+    pub pc: u32,
+    /// The condition on the recorded path, and the other way's.
+    pub cond: String,
+    pub other: String,
+    /// What the condition's data comes from, for the partial note (envdeep2).
+    pub why: String,
 }
 
 struct Em<'a> {
@@ -164,11 +198,13 @@ struct Em<'a> {
     tmp: HashMap<u32, String>,
     lines: Vec<String>,
     branches: Vec<(u32, String)>,
+    guards: Vec<GuardLine>,
     opaque: Vec<String>,
     tables: Vec<u32>,
     states: Vec<u32>,
     loops: Vec<(u32, String)>,
     guesses: Vec<String>,
+    per_iter: Vec<String>,
     depth: usize,
     nstmts: usize,
     /// Params used (anywhere) other than as a carry init.
@@ -182,28 +218,36 @@ pub fn emit_fn(g: &Graph, lf: &Lifted, rl: &Rolled, nm: &mut Names, name: &str, 
         rl,
         nm,
         params: param_names,
-        var: HashMap::new(),
-        inl: HashSet::new(),
-        uses: HashMap::new(),
-        cvar: HashMap::new(),
-        lidx: HashMap::new(),
-        tmp: HashMap::new(),
+        var: HashMap::default(),
+        inl: HashSet::default(),
+        uses: HashMap::default(),
+        cvar: HashMap::default(),
+        lidx: HashMap::default(),
+        tmp: HashMap::default(),
         lines: Vec::new(),
         branches: Vec::new(),
+        guards: Vec::new(),
         opaque: Vec::new(),
         tables: Vec::new(),
         states: Vec::new(),
         loops: Vec::new(),
         guesses: Vec::new(),
+        per_iter: Vec::new(),
         depth: 1,
         nstmts: 0,
         hints,
     };
+    let dbg = std::env::var("ROVE_RECON_DEBUG").is_ok();
+    let t0 = std::time::Instant::now();
     em.count_uses();
     em.plan_inline();
+    let t1 = t0.elapsed().as_millis();
     let header = format!("local function {name}({})", em.params.join(", "));
     let items = rl.items.clone();
     em.block(&items);
+    if dbg && t0.elapsed().as_millis() >= 20 {
+        eprintln!("recon: emit {name}: plan {t1} ms, block {} ms, {} lines, {} bytes", t0.elapsed().as_millis() - t1, em.lines.len(), em.lines.iter().map(|l| l.len()).sum::<usize>());
+    }
     let outs: Vec<String> = rl.outs.iter().map(|o| em.gx(o).s).collect();
     if !outs.is_empty() {
         let l = format!("return {}", outs.join(", "));
@@ -222,6 +266,12 @@ pub fn emit_fn(g: &Graph, lf: &Lifted, rl: &Rolled, nm: &mut Names, name: &str, 
         nstmts: em.nstmts,
         loops: em.loops,
         guesses: em.guesses,
+        unrolled: unrolled_loops(g, lf, rl).into_iter().chain(em.per_iter).collect(),
+        // (one line on: the header)
+        guards: em.guards.into_iter().map(|mut x| {
+            x.line += 1;
+            x
+        }).collect(),
     }
 }
 
@@ -235,7 +285,7 @@ impl<'a> Em<'a> {
     }
 
     fn count_uses(&mut self) {
-        let mut uses: HashMap<u32, u32> = HashMap::new();
+        let mut uses: HashMap<u32, u32> = HashMap::default();
         let mut add = |g: &Gx| {
             if let Gx::Ref(t, _) = g {
                 *uses.entry(*t).or_insert(0) += 1;
@@ -283,15 +333,6 @@ impl<'a> Em<'a> {
         }) || s.args.iter().any(|a| matches!(a, Ex::State(_)))
     }
 
-    /// Reads a loop-carried variable (itself or through what is inlined into it).
-    fn reads_carry(&self, t: u32) -> bool {
-        self.rl.gen[t as usize].iter().any(|g| match g {
-            Gx::Carry(..) | Gx::After(..) => true,
-            Gx::Ref(x, 0) => *x < t && self.inl.contains(x) && self.reads_carry(*x),
-            _ => false,
-        })
-    }
-
     fn carried(&self, t: u32) -> bool {
         self.rl.owner[t as usize].is_some_and(|l| self.rl.loops[l as usize].carried.contains_key(&t))
     }
@@ -300,7 +341,7 @@ impl<'a> Em<'a> {
     /// effect between that could change what they read.
     fn plan_inline(&mut self) {
         // The user of each statement (the first one found) and where.
-        let mut user: HashMap<u32, u32> = HashMap::new();
+        let mut user: HashMap<u32, u32> = HashMap::default();
         for (t, ops) in self.rl.gen.iter().enumerate() {
             if self.rl.dead[t] {
                 continue;
@@ -312,6 +353,10 @@ impl<'a> Em<'a> {
             }
         }
         let n = self.lf.stmts.len() as u32;
+        // Whether each statement reads a loop-carried variable (itself or through what is inlined
+        // into it), from its operands' (decided first: an operand comes before its user). The
+        // recursive form walked every inlined chain again for each statement on it.
+        let mut rcv: Vec<bool> = vec![false; n as usize];
         // The return statement is the last user of all.
         for g in &self.rl.outs {
             if let Gx::Ref(x, 0) = g {
@@ -319,6 +364,11 @@ impl<'a> Em<'a> {
             }
         }
         for t in 0..n {
+            rcv[t as usize] = self.rl.gen[t as usize].iter().any(|g| match g {
+                Gx::Carry(..) | Gx::After(..) => true,
+                Gx::Ref(x, 0) => *x < t && self.inl.contains(x) && rcv[*x as usize],
+                _ => false,
+            });
             if !self.live(t) || self.uses.get(&t).copied().unwrap_or(0) != 1 {
                 continue;
             }
@@ -342,7 +392,7 @@ impl<'a> Em<'a> {
                 continue;
             }
             let mem = self.reads_memory(t);
-            let rc = self.reads_carry(t);
+            let rc = rcv[t as usize];
             let mut ok = true;
             for m in (t + 1)..u.min(n) {
                 if !self.live(m) {
@@ -495,6 +545,12 @@ impl<'a> Em<'a> {
             Gx::Atom(e) => self.ex_atom(e),
             Gx::Carry(t, d, _) => atom(self.cvar.get(&(*t, *d)).cloned().unwrap_or_else(|| "nil".into())),
             Gx::After(t, m, _) => atom(self.cvar.get(&(*t, m + 1)).cloned().unwrap_or_else(|| "nil".into())),
+            Gx::Sel { g, t, f } => {
+                let b = self.var.get(&(*g, 0)).cloned().unwrap_or_else(|| "false".into());
+                let tv = val_text(self.g, *t).unwrap_or_else(|| "nil".into());
+                let fv = val_text(self.g, *f).unwrap_or_else(|| "nil".into());
+                E { s: format!("(if {b} then {tv} else {fv})"), p: 100 }
+            }
         }
     }
 
@@ -615,6 +671,89 @@ impl<'a> Em<'a> {
         if taken { pos } else { neg }
     }
 
+    /// What a guard's condition reads, in words: the call's parameters, the script's tables
+    /// (as the call found them, or kept across calls), upvalues it keeps, results of functions
+    /// the log cannot see into. Constants alone say so (the data is then the tables'/state's).
+    fn guard_origin(&mut self, t: u32) -> String {
+        let mut params: Vec<u32> = Vec::new();
+        let mut tabs: Vec<u32> = Vec::new();
+        let mut state = false;
+        let mut opaque: Vec<String> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::default();
+        let mut stack = vec![t];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 4096 {
+                continue;
+            }
+            let Some(st) = self.lf.stmts.get(x as usize) else { continue };
+            if st.k == SK::Opaque {
+                let nm = if st.name != 0 { self.g.name(st.name).to_string() } else { "an unseen function".to_string() };
+                if !opaque.contains(&nm) {
+                    opaque.push(nm);
+                }
+            }
+            if matches!(st.k, SK::TRead) && st.aux != 7 && !tabs.contains(&st.table) {
+                tabs.push(st.table);
+            }
+            for a in &st.args {
+                match *a {
+                    Ex::Param(i) if !params.contains(&i) => params.push(i),
+                    Ex::Ref(r, _) => stack.push(r),
+                    Ex::Table(tid) if !tabs.contains(&tid) => tabs.push(tid),
+                    Ex::State(_) => state = true,
+                    _ => {}
+                }
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        params.sort_unstable();
+        if !params.is_empty() {
+            let names: Vec<String> = params.iter().map(|i| self.params.get(*i as usize).cloned().unwrap_or_else(|| format!("a{}", i + 1))).collect();
+            parts.push(format!("the call's {} {}", if names.len() == 1 { "argument" } else { "arguments" }, names.join(", ")));
+        }
+        let mut captured: Vec<String> = Vec::new();
+        let mut kept: Vec<String> = Vec::new();
+        let mut made = false;
+        for tid in tabs {
+            match self.lf.tables.get(&tid) {
+                Some(TabOrigin::Captured) => captured.push(self.tname(tid)),
+                Some(TabOrigin::State) => kept.push(self.tname(tid)),
+                Some(TabOrigin::Param(i)) => {
+                    let n = self.params.get(*i as usize).cloned().unwrap_or_else(|| format!("a{}", i + 1));
+                    if !params.contains(i) {
+                        parts.push(format!("the table passed as {n}"));
+                    }
+                }
+                Some(TabOrigin::Local(_)) => made = true,
+                None => {}
+            }
+        }
+        if !captured.is_empty() {
+            parts.push(format!("the script's {} {} as the call found {}", if captured.len() == 1 { "table" } else { "tables" }, captured.join(", "), if captured.len() == 1 { "it" } else { "them" }));
+        }
+        if !kept.is_empty() {
+            parts.push(format!("the {} {}, which the function changes from call to call", if kept.len() == 1 { "table" } else { "tables" }, kept.join(", ")));
+        }
+        if state {
+            parts.push("a value the function keeps between calls".to_string());
+        }
+        if !opaque.is_empty() {
+            parts.push(format!("what {} returned", opaque.join(", ")));
+        }
+        if parts.is_empty() {
+            // (a constant is data here when an earlier branch on the data chose it: the
+            // trace taints a constant loaded right after such a branch, as a VM's dispatch does)
+            return if made {
+                "its operands are constants and tables the call builds, picked by an earlier branch on the data".to_string()
+            } else {
+                "its operands are constants, picked by an earlier branch on the data".to_string()
+            };
+        }
+        let last = parts.pop().unwrap_or_default();
+        let list = if parts.is_empty() { last } else { format!("{} and {last}", parts.join(", ")) };
+        format!("it depends on {list}")
+    }
+
     fn line_of(&self, t: u32) -> u32 {
         let s = &self.lf.stmts[t as usize];
         self.g.protos.get(&s.proto).map(|p| p.line_at(s.pc)).unwrap_or(0)
@@ -672,11 +811,25 @@ impl<'a> Em<'a> {
                 if s.aux == 2 {
                     return;
                 }
+                if self.rl.varied.contains(&t) {
+                    // Both ways across the loop's iterations: what depended on it is a `Sel`.
+                    let read = self.rl.gen.iter().enumerate().any(|(x, ops)| !self.rl.dead[x] && ops.iter().any(|g| matches!(g, Gx::Sel { g, .. } if *g == t)));
+                    if read {
+                        let cond = self.guard_cond(t, true);
+                        let n = self.nm.fresh("jumped");
+                        self.line(format!("local {n} = {cond}"));
+                        self.var.insert((t, 0), n);
+                    }
+                    return;
+                }
                 let line = self.line_of(t);
                 let cond = self.guard_cond(t, s.aux == 1);
+                let other = self.guard_cond(t, s.aux != 1);
                 self.line(format!("-- branch (L{line}): only this way in the recorded calls; the other path never ran"));
+                let why = self.guard_origin(t);
+                self.guards.push(GuardLine { line: self.lines.len(), proto: s.proto, pc: s.pc, cond: cond.clone(), other, why: why.clone() });
                 self.line(format!("assert({cond}, \"a path the trace never saw (L{line})\")"));
-                self.branches.push((line, cond));
+                self.branches.push((line, branch_text(&cond, &why)));
                 return;
             }
             SK::TNew if s.op != 1 && carry.is_none() => {
@@ -804,7 +957,19 @@ impl<'a> Em<'a> {
             let var = if used { self.nm.fresh(hint.as_deref().unwrap_or("i")) } else { "_".to_string() };
             self.lidx.insert(l, (var.clone(), a, b));
             let last = a + b * (li.c as f64 - 1.0);
-            let end = self.trip_bound(a, b, li.c, li.s0).unwrap_or_else(|| num_text(last));
+            let bound = self.trip_bound(l, a, b, li.c, li.s0);
+            // A bound from the data with values recorded one per iteration (a K table): a longer
+            // input reads past the table, a shorter one is not what was checked.
+            if let Some(e) = &bound {
+                let per_iter = self.rl.gen.iter().enumerate().any(|(t, ops)| !self.rl.dead[t] && ops.iter().any(|g| matches!(g, Gx::Seq { l: x, q, .. } if *x == l && *q >= li.c)));
+                if per_iter {
+                    let u = format!("the loop to {e} uses a value per iteration taken from the recorded run (a K table), so it holds only for inputs of the recorded sizes");
+                    if !self.per_iter.contains(&u) {
+                        self.per_iter.push(u);
+                    }
+                }
+            }
+            let end = bound.unwrap_or_else(|| num_text(last));
             header = if b == 1.0 { format!("for {var} = {}, {end} do", num_text(a)) } else { format!("for {var} = {}, {end}, {} do", num_text(a), num_text(b)) };
         }
         self.loops.push((li.c, header.clone()));
@@ -923,7 +1088,7 @@ impl<'a> Em<'a> {
 
     /// The loop's end as the length of a string the function has (`#data`),
     /// when that length bounds the recorded trip count exactly.
-    fn trip_bound(&mut self, a: f64, b: f64, c: u32, s0: u32) -> Option<String> {
+    fn trip_bound(&mut self, l: u32, a: f64, b: f64, c: u32, s0: u32) -> Option<String> {
         if b <= 0.0 {
             return None;
         }
@@ -936,6 +1101,11 @@ impl<'a> Em<'a> {
             Some(Ok(None)) => return None,
             Some(Ok(Some(t))) => return Some(t),
             _ => {}
+        }
+        // No VM loop (an interpreter runs the script's loop): the check that kept it going,
+        // the index against a value from before the loop (`a <= n`), is the end.
+        if let Some(e) = self.guard_bound(l, a, b) {
+            return Some(e);
         }
         let mut cands: Vec<(String, f64)> = Vec::new();
         for (i, v) in self.lf.params.iter().enumerate() {
@@ -962,7 +1132,82 @@ impl<'a> Em<'a> {
     }
 }
 
+/// The VM's numeric for loops in the function's frame that ran the same number of times (1+) in each run, to
+/// a limit that is not a constant (`#data`, a parameter), with the function's statements in their
+/// body, and that no rolled loop covers (one with the same trip count whose template lies in the
+/// body): ecbEncrypt's `for i = 1, #data, 16` over a recorded two-block input, written out twice.
+fn unrolled_loops(g: &Graph, lf: &Lifted, rl: &Rolled) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(loops) = g.forn.get(&lf.frame) else { return out };
+    for (p0, end, runs) in loops {
+        let Some(&(_, trip)) = runs.first() else { continue };
+        if trip < 1 || runs.iter().any(|r| r.1 != trip) || runs.iter().all(|r| r.0 == NONE || g.node(r.0).kind == K::Lit) {
+            continue;
+        }
+        let inside = |pc: u32| *p0 < pc && pc < *end;
+        let body = lf.stmts.iter().filter(|st| st.frame == lf.frame && inside(st.pc)).count();
+        if body < 2 * trip as usize || body < 2 {
+            continue;
+        }
+        let rolled = rl.loops.iter().any(|li| li.c == trip && lf.stmts.get(li.s0 as usize).is_some_and(|st| st.frame == lf.frame && inside(st.pc)));
+        if !rolled {
+            let line = g.proto_of_frame(lf.frame).map(|p| p.lines.get(*p0 as usize).map(|l| *l as i64).unwrap_or(p.line as i64)).unwrap_or(0);
+            out.push(if trip == 1 {
+                format!("a loop of the function (at L{line}) to a bound from the data ran once in every recorded call; its body is written out once, not as a loop: the reconstruction holds only for inputs of that size")
+            } else {
+                format!("a loop of the function (at L{line}) ran {trip} times to a bound from the data and is written out {trip} times, not as a loop: the reconstruction holds only for inputs of that size")
+            });
+        }
+    }
+    out
+}
+
 impl Em<'_> {
+    /// A loop's end from its own check: a guard of the body (or its exit) comparing the index with
+    /// an operand from outside the loop. None when there is none, or it is a constant.
+    fn guard_bound(&mut self, l: u32, a: f64, b: f64) -> Option<String> {
+        if b != 1.0 {
+            return None;
+        }
+        let li = self.rl.loops[l as usize].clone();
+        let var = self.lidx.get(&l)?.0.clone();
+        if var == "_" {
+            return None;
+        }
+        let is_idx = |g: &Gx| matches!(g, Gx::Lin { c0, terms } if *c0 == a && terms.len() == 1 && terms[0].0 == l && terms[0].1 == 1.0);
+        let outside = |g: &Gx| match g {
+            Gx::Ref(t, _) => *t < li.s0,
+            Gx::Atom(Ex::Param(_)) => true,
+            _ => false,
+        };
+        for t in (li.s0..li.s0 + li.p).chain(li.exit) {
+            let st = &self.lf.stmts[t as usize];
+            let ops = &self.rl.gen[t as usize];
+            if st.k != SK::Guard || st.aux == 2 || ops.len() != 2 || !(is_idx(&ops[0]) && outside(&ops[1]) || is_idx(&ops[1]) && outside(&ops[0])) {
+                continue;
+            }
+            // the way that kept the loop going: a body check's recorded way, an exit's other one
+            let going = if Some(t) == li.exit { st.aux != 1 } else { st.aux == 1 };
+            let cond = self.guard_cond(t, going);
+            let end = if let Some(x) = cond.strip_prefix(&format!("{var} <= ")) {
+                x.to_string()
+            } else if let Some(x) = cond.strip_prefix(&format!("{var} < ")) {
+                format!("{x} - 1")
+            } else if let Some(x) = cond.strip_suffix(&format!(" >= {var}")) {
+                x.to_string()
+            } else if let Some(x) = cond.strip_suffix(&format!(" > {var}")) {
+                format!("{x} - 1")
+            } else {
+                continue;
+            };
+            if end.contains(" or ") || end.contains(" and ") {
+                continue;
+            }
+            return Some(end);
+        }
+        None
+    }
+
     /// The limit of the innermost numeric for loop of the VM around statement
     /// `s0` that ran `c` times: Ok(None) a constant, Ok(Some("#p")) the length
     /// of parameter p, Err: something else (the caller guesses as before).
@@ -979,7 +1224,16 @@ impl Em<'_> {
                     return None;
                 }
                 let x = self.g.arg(m, 0);
-                (x != NONE && self.g.node(x).kind == K::Param && self.g.node(x).frame == self.lf.frame).then(|| self.params.get(self.g.node(x).x as usize).map(|pn| format!("#{pn}"))).flatten()
+                if x == NONE {
+                    return None;
+                }
+                if self.g.node(x).kind == K::Param && self.g.node(x).frame == self.lf.frame {
+                    return self.params.get(self.g.node(x).x as usize).map(|pn| format!("#{pn}"));
+                }
+                // A string the function made (msg padded by a loop before): its variable.
+                let t = self.lf.stmts.iter().position(|s| s.node == x)? as u32;
+                let v = self.var.get(&(t, 0)).or_else(|| self.cvar.get(&(t, 1)))?;
+                Some(format!("#{v}"))
             };
             let k = match nd.kind {
                 K::Lit => Ok(None),
@@ -1068,4 +1322,10 @@ pub fn table_literal_with(g: &Graph, entries: &[(Val, Val)], vt_of: &dyn Fn(Val)
         parts.push(format!("[{kt}] = {vt}"));
     }
     Some(format!("{{{}}}", parts.join(", ")))
+}
+
+/// A one-way branch for the partial note: its condition and, after a unit separator, what
+/// its data comes from (mod.rs splits them).
+pub fn branch_text(cond: &str, why: &str) -> String {
+    if why.is_empty() { cond.to_string() } else { format!("{cond}\u{1f}{why}") }
 }

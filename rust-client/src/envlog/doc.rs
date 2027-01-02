@@ -198,6 +198,8 @@ pub struct SearchOut {
     /// The line to go on from (None: the end was reached).
     pub next: Option<u64>,
     pub scanned_bytes: u64,
+    /// Bytes of frames the search filter ruled out (not read).
+    pub skipped_bytes: u64,
 }
 
 impl Doc {
@@ -338,6 +340,8 @@ impl Doc {
             }
             false
         };
+        // The query as the filters see it (only an ASCII query of 3 bytes or more uses them).
+        let filter = (needle.is_ascii() && needle.len() >= 3).then(|| needle.as_bytes().to_vec());
         let mut line = 1u64;
         let head_lines = line_count(&self.head);
         if from < line + head_lines && look(&self.head, line, &mut out) {
@@ -349,12 +353,30 @@ impl Doc {
                 line += p.lines;
                 continue;
             }
+            let disk = match &p.src {
+                Src::Disk { z, ix, .. } => Some((z.clone(), ix.z)),
+                Src::Mem { .. } => None,
+            };
+            if let (Some(f), Some((z, off))) = (&filter, &disk) {
+                if let Some(bits) = bloom_get(z, *off) {
+                    if !bloom_may(&bits, f) {
+                        out.skipped_bytes += p.bytes;
+                        line += p.lines;
+                        continue;
+                    }
+                }
+            }
             if out.scanned_bytes >= budget {
                 out.next = Some(line.max(from));
                 return Ok(out);
             }
             let t = p.text()?;
             out.scanned_bytes += p.bytes;
+            if let Some((z, off)) = &disk {
+                if bloom_get(z, *off).is_none() {
+                    bloom_put(z, *off, bloom_of(&t));
+                }
+            }
             if look(&t, line, &mut out) {
                 return Ok(out);
             }
@@ -362,6 +384,76 @@ impl Doc {
         }
         look(&self.foot, line, &mut out);
         Ok(out)
+    }
+}
+
+// ---------- search filter ----------
+//
+// A search of a big log on disk used to decompress every frame on every ask (up to 256 MB per
+// request). Each frame gets a trigram filter the first time it is searched: one bit per hashed
+// 3-byte window of its lowercased text (BLOOM_BITS bits). A later search skips every frame whose
+// filter lacks one of the query's trigrams (no false negatives: a frame that holds the query
+// holds all its trigrams). Kept in memory, bounded (the oldest filters go first).
+
+/// Bits per frame filter (32 KiB: a 1 MiB frame of log text has far fewer distinct trigrams).
+const BLOOM_BITS: usize = 1 << 18;
+/// Filters kept at most (32 MiB).
+const BLOOM_KEEP: usize = 1024;
+
+type Bloom = Arc<Vec<u64>>;
+
+fn bloom_cache() -> &'static std::sync::Mutex<(std::collections::HashMap<(Arc<PathBuf>, u64), Bloom>, std::collections::VecDeque<(Arc<PathBuf>, u64)>)> {
+    static C: std::sync::OnceLock<std::sync::Mutex<(std::collections::HashMap<(Arc<PathBuf>, u64), Bloom>, std::collections::VecDeque<(Arc<PathBuf>, u64)>)>> =
+        std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+#[inline]
+fn tri_bit(a: u8, b: u8, c: u8) -> usize {
+    ((u32::from(a) | u32::from(b) << 8 | u32::from(c) << 16).wrapping_mul(0x9E37_79B1) >> (32 - 18)) as usize
+}
+
+/// The filter of `text`: its trigrams as `search` lowercases it (ASCII text byte by byte; other
+/// text through `to_lowercase`, the same as a line is matched).
+fn bloom_of(text: &str) -> Vec<u64> {
+    let mut bits = vec![0u64; BLOOM_BITS / 64];
+    let lowered;
+    let b: &[u8] = if text.is_ascii() {
+        lowered = text.as_bytes().to_ascii_lowercase();
+        &lowered
+    } else {
+        lowered = text.to_lowercase().into_bytes();
+        &lowered
+    };
+    for w in b.windows(3) {
+        let i = tri_bit(w[0], w[1], w[2]);
+        bits[i >> 6] |= 1 << (i & 63);
+    }
+    bits
+}
+
+/// Whether a filter may hold `needle` (lowercased, ASCII, 3 bytes or more).
+fn bloom_may(bits: &[u64], needle: &[u8]) -> bool {
+    needle.windows(3).all(|w| {
+        let i = tri_bit(w[0], w[1], w[2]);
+        bits[i >> 6] & (1 << (i & 63)) != 0
+    })
+}
+
+fn bloom_get(z: &Arc<PathBuf>, off: u64) -> Option<Bloom> {
+    bloom_cache().lock().ok()?.0.get(&(z.clone(), off)).cloned()
+}
+
+fn bloom_put(z: &Arc<PathBuf>, off: u64, bits: Vec<u64>) {
+    let Ok(mut c) = bloom_cache().lock() else { return };
+    let key = (z.clone(), off);
+    if c.0.insert(key.clone(), Arc::new(bits)).is_none() {
+        c.1.push_back(key);
+    }
+    while c.1.len() > BLOOM_KEEP {
+        if let Some(old) = c.1.pop_front() {
+            c.0.remove(&old);
+        }
     }
 }
 

@@ -264,7 +264,10 @@ Proto* forwarding_prototype(lua_State* L, int replacement, Proto* original) {
     p->numparams = 0;
     p->is_vararg = 1;
     p->maxstacksize = 2;
-    p->execflags = uint8_t(PEF_HOOK_FORWARD | (orig_vararg ? PEF_HOOK_VARARG : 0));
+    // PEF_HOOK_SCRIPT: the env logger still names a hooked script function
+    // the script's own (its prototype is this stub now). Only it reads the bit.
+    const bool script = (original->execflags & (PEF_ROVE_ENVLOG | PEF_HOOK_SCRIPT)) != 0;
+    p->execflags = uint8_t(PEF_HOOK_FORWARD | (orig_vararg ? PEF_HOOK_VARARG : 0) | (script ? PEF_HOOK_SCRIPT : 0));
     p->hook_numparams = orig_numparams;
 
     constexpr int kCodeCount = 5;
@@ -1856,6 +1859,10 @@ int rove_coclose(lua_State* L) {
         // The VM's close resets such a thread before anything else runs.
         void (*const ended)(lua_State*, int) = rove_thread_ended.load(std::memory_order_relaxed);
         if ((status == LUA_COFIN || status == LUA_COERR || status == LUA_COSUS) && ended) ended(co, 1);
+        // The env logger: a suspended logged thread closed by the script (task.cancel closes
+        // through here too) ends killed; its waiting calls never return (not "still waiting").
+        if (status == LUA_COSUS && LUAU_UNLIKELY(co->rovecalls & ROVE_THREAD_ENVLOG))
+            rove_envlog_thread_end(co, 2);
     }
     return vm_coclose.load(std::memory_order_relaxed)(L);
 }

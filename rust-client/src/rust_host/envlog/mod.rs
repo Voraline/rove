@@ -29,6 +29,10 @@ mod identity_tests;
 mod crypto_tests;
 #[cfg(test)]
 mod toggle_tests;
+#[cfg(test)]
+mod honesty_tests;
+#[cfg(test)]
+mod perf_tests;
 
 use crate::envlog::{builder::EnvLogBuilder, model::*, redact::SecretMatcher};
 use mlua::{Function, Lua, Table, Thread, Value};
@@ -202,6 +206,9 @@ pub(crate) enum Annotation {
     Api(ApiDetail),
     /// Response facts of an HTTP call (async: from the network pump).
     HttpResult { status: Option<u16>, resp_headers: Vec<String>, resp_len: u64, resp_sha256: String },
+    /// A real request got no answer: `refused` = the sandbox's public-only
+    /// guard stopped it before anything was sent; else the HttpError name.
+    HttpFailed { refused: bool, error: String },
     /// A loaded chunk (loadstring, loadfile): its id, origin and size.
     Load { chunk: u32, origin: CodeOrigin, size: u64, sha256: String, ok: bool, error: Option<String> },
     Flag(Flag),
@@ -220,6 +227,9 @@ pub(crate) struct Finished {
     /// envbig: the run's log on disk (its outputs are read from there).
     pub spill: Option<crate::envlog::spill::Spill>,
     pub total: u64,
+    /// envdeep2: a deep trace still rebuilding (recon's own thread): the `ended` push it sends
+    /// when done (with the crypto section filled in and the spill finished then).
+    pub rebuilding: Option<Json>,
 }
 
 /// Run state on the VM thread.
@@ -227,7 +237,7 @@ pub(crate) struct Run {
     pub vm: usize,
     pub opts: Options,
     pub builder: EnvLogBuilder,
-    pub secrets: SecretMatcher,
+    pub secrets: std::sync::Arc<SecretMatcher>,
     pub started: Instant,
     pub last_event: Instant,
     /// When the scheduler last resumed a logged thread: a thread waiting on
@@ -257,6 +267,10 @@ pub(crate) struct Run {
     pub workspace: Option<super::source_helpers::WorkspaceOverlay>,
     /// Simulated input after idle (sandbox).
     pub sim: simulate::SimState,
+    /// Parents / names before the script changed them since the last flush
+    /// (`note_hierarchy`), and how many were noted this flush.
+    pub hier: HashMap<String, Vec<HierNote>>,
+    pub hier_notes: usize,
 }
 
 /// A name-map entry.
@@ -264,6 +278,38 @@ pub(crate) struct Run {
 pub(crate) struct Name {
     pub name: String,
     pub executor: bool,
+}
+
+/// An instance's parent and name just before the script changed one of them
+/// (`note_hierarchy`), `at` = how many records the VM held then.
+#[derive(Clone, Debug)]
+pub(crate) struct HierNote {
+    pub at: usize,
+    pub parent: Option<String>,
+    pub name: String,
+}
+
+/// Before a script's Parent / Name write or a Destroy's unparenting: what the
+/// instance's parent and name were, so the log shows each event's path as it
+/// was then (flush runs once a frame, after the change). Only while a run is
+/// active; bounded per flush.
+pub(crate) fn note_hierarchy(lua: &Lua, world: &super::world::World, id: &str) {
+    if !ACTIVE.with(|a| a.get()) {
+        return;
+    }
+    let vm = vm_key(lua);
+    RUN.with(|r| {
+        let Ok(mut r) = r.try_borrow_mut() else { return };
+        let Some(run) = r.as_mut().filter(|run| run.vm == vm) else { return };
+        if run.hier_notes >= 50_000 {
+            return;
+        }
+        let at = unsafe { raw::rove_envlog_nrecs(lua.current_state_ptr()) };
+        run.hier_notes += 1;
+        let parent = world.nodes.parent_str(id).flatten().map(|p| p.into_owned());
+        let name = world.nodes.header_name(id).map(|n| n.into_owned()).unwrap_or_default();
+        run.hier.entry(id.to_owned()).or_default().push(HierNote { at, parent, name });
+    });
 }
 
 /// The VM's identity: its callback table (one per VM, shared by its threads).
@@ -301,6 +347,19 @@ pub(crate) fn traced_raw(state: *mut mlua::ffi::lua_State) -> bool {
     }
     // rovecalls sits right after `singlestep` (lstate.h): use the C side.
     unsafe { raw::rove_envlog_tid(state) != 0 }
+}
+
+/// task.cancel on a suspended logged thread (it closes through the
+/// original coroutine.close, not the wrapper that reports it): the thread
+/// ends killed and the calls it waited in never return.
+pub(crate) fn thread_cancelled(lua: &Lua, thread: &Thread) {
+    let state = thread.to_pointer() as *mut mlua::ffi::lua_State;
+    if !traced_raw(state) || thread.status() != mlua::thread::ThreadStatus::Resumable {
+        return;
+    }
+    unsafe {
+        let _ = lua.exec_raw::<()>((), |_| raw::rove_envlog_thread_end(state, 2));
+    }
 }
 
 /// Whether the code calling into Rust right now (inside a callback, the
@@ -416,6 +475,11 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
     if !matches!(opts.trace.as_str(), "off" | "normal" | "deep") {
         opts.trace = "normal".into();
     }
+    // No data trace, no reconstruction: what it rebuilds is reported in the crypto section, which
+    // a run without the data trace does not have (its trace cost the run for nothing, envteam2 #31).
+    if opts.trace == "off" {
+        opts.recon = "off".into();
+    }
     // The prelude's keys (Execute's prelude, instances.rs), set as it does:
     // in getgenv(), falling back to _G, before the run starts.
     // (The genv the VM was built with: no Luau call a script could hook.)
@@ -482,7 +546,7 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
         max_seconds: opts.max_seconds.clamp(5, MAX_RUN_SECONDS),
         opts,
         builder,
-        secrets,
+        secrets: std::sync::Arc::new(secrets),
         started: now,
         last_event: now,
         last_resume: now,
@@ -503,14 +567,33 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, mut op
         hidden_frames: HashSet::new(),
         workspace: None,
         sim: simulate::SimState::default(),
+        hier: HashMap::new(),
+        hier_notes: 0,
     };
     run.flush.source = Some(source.to_owned());
     run.flush.literal_text = crate::envlog::insights::revealed::source_literals(source).join("\0");
     crypto::start(lua, &run.opts);
     collect_names(lua, env, &mut run).map_err(e)?;
     let recon_mode = if run.opts.trace == "deep" && run.opts.recon == "on" { "deep".to_string() } else { run.opts.recon.clone() };
+    // (a deep reconstruction still going for an earlier run of this VM: it stops and its log ends)
+    if let Some((old, _, _)) = recon::job_state() {
+        recon::job_cancel(&old);
+        let t0 = Instant::now();
+        while recon::job_pending(&old) && t0.elapsed() < Duration::from_secs(10) {
+            poll_recon();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    if recon::wanted(&run.opts.mode, &recon_mode, source.len()).is_some() {
+        // (recon::start below drops a job that did not stop in time: its log ends now)
+        recon::job_drop();
+        end_orphans(None);
+    }
     if let Some(mult) = recon::wanted(&run.opts.mode, &recon_mode, source.len()) {
-        recon::start(lua, mult);
+        let names: HashMap<usize, String> = run.names.iter().map(|(k, v)| (*k, v.name.clone())).collect();
+        let sm = run.secrets.clone();
+        let secret: recon::Secret = std::sync::Arc::new(move |b: &[u8]| !sm.scan(b).is_empty() || sm.holds_piece(b));
+        recon::start(lua, mult, run.builder.spill().map(|s| s.dir.clone()), &run.opts.run, &names, secret);
     }
     // Mark the root tree (chunk 0); calls into it are not events.
     unsafe {
@@ -618,7 +701,12 @@ const QUIET_FNS: &[&str] = &["type", "typeof", "tostring", "tonumber", "select",
     "tick", "time", "elapsedTime", "os.clock", "os.time", "os.date", "os.difftime"];
 /// Libraries whose functions get dotted names in the name map.
 const NAMED_LIBS: &[&str] = &["crypt", "base64", "Drawing", "debug", "http", "fs", "filesystem", "cache", "WebSocket", "websocket", "task",
-    "coroutine", "os", "syn", "fluxus", "lz4", "zstd", "Instance", "game"];
+    "coroutine", "os", "syn", "fluxus", "lz4", "zstd", "Instance", "game",
+    // Datatype libraries that are not quiet: named, so a constructor an
+    // obfuscator reads off the table (`Path2DControlPoint.new`) is written
+    // by its path, not as an unnamed C function `new`.
+    "Path2DControlPoint", "PathWaypoint", "CatalogSearchParams", "Content", "SharedTable", "FloatCurveKey", "RotationCurveKey",
+    "CellId", "DockWidgetPluginGuiInfo", "SecurityCapabilities"];
 /// Internal names hidden from the log (§6.5).
 pub(crate) fn hidden_name(name: &str) -> bool {
     name.starts_with("__rove_") || name.starts_with("__mlua_") || matches!(name, "__network_start" | "__network_abandon" | "__socket_read" | "__network_refused" | "__game_http_get" | "__game_http_post")
@@ -785,6 +873,7 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
                         "pcall" | "xpcall" | "ypcall" => fold.push((f.clone(), 2)),
                         "rawget" | "rawset" | "rawequal" => fold.push((f.clone(), 1)),
                         "setmetatable" => fold.push((f.clone(), 6)),
+                        "getrawmetatable" => fold.push((f.clone(), 8)),
                         _ => {}
                     }
                     add(key, &f, run);
@@ -809,6 +898,8 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
     for (f, cls) in fold {
         if cls == 6 {
             unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_setmt_fn(state, -1))? };
+        } else if cls == 8 {
+            unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_rawmt_fn(state, -1))? };
         } else {
             unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_fold_fn(state, -1, cls))? };
         }
@@ -1086,27 +1177,145 @@ pub(crate) fn stop(lua: &Lua, reason: &str) -> Option<String> {
     // `total`: every event the run made (past the cut too), `events`: kept.
     let mut total = log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total);
     let mut kept = log.events.len() as u64;
+    // envdeep2: a deep trace's reconstruction is still going on its own thread: the log is kept
+    // (its pages can be read), and "ended" goes out with the crypto section when it is done.
+    let rebuilding = recon::job_pending(&id);
     let spill = spill.map(|mut sp| {
         sp.drain();
         let st = sp.state.lock().unwrap();
         total = log.cut.as_ref().map_or(st.events, |c| c.total).max(total_now);
         kept = st.events;
         drop(st);
-        if let Err(e) = finish_spill(&mut sp, &log, total) {
-            eprintln!("envlog: spill of {id} not finished: {e}");
+        if !rebuilding {
+            if let Err(e) = finish_spill(&mut sp, &log, total) {
+                eprintln!("envlog: spill of {id} not finished: {e}");
+            }
         }
         sp
     });
-    push(json!({"type":"ended","run":id,"reason":reason,"events":kept,"total":total,"flags":flags,"spilled":spill.is_some()}));
+    let ended = json!({"type":"ended","run":id,"reason":reason,"events":kept,"total":total,"flags":flags,"spilled":spill.is_some()});
+    if rebuilding {
+        RECON_POLL.store(true, std::sync::atomic::Ordering::Release);
+        push(recon_push(&id));
+    } else {
+        push(ended.clone());
+    }
     FINISHED.with(|f| {
         let mut f = f.borrow_mut();
         f.retain(|x| x.ended.elapsed() < KEEP_FINISHED && x.log.run != id);
         while f.len() >= MAX_FINISHED {
             f.pop_front();
         }
-        f.push_back(Finished { log, ended: Instant::now(), lua: None, lua_plain: None, json: None, spill, total });
+        f.push_back(Finished { log, ended: Instant::now(), lua: None, lua_plain: None, json: None, spill, total, rebuilding: rebuilding.then_some(ended) });
     });
     Some(id)
+}
+
+/// envdeep2: a deep reconstruction is going on (the live tick polls `envlog_events` while set).
+pub(crate) static RECON_POLL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static RECON_PUSHED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// The progress push of the deep reconstruction of `run`: {"type":"recon", run, stage, done,
+/// windows, current, verified, partial, ms}.
+fn recon_push(run: &str) -> Json {
+    let (stage, done, windows, current, verified, partial, ms) = match recon::job_state() {
+        Some((r, p, _)) if r == run => (p.stage, p.done, p.windows, p.current, p.verified, p.partial, 0u64),
+        _ => ("done", 0, 0, String::new(), 0, 0, 0),
+    };
+    let ms = ms.max(recon::job_ms().unwrap_or(0));
+    json!({"type":"recon","run":run,"stage":stage,"done":done,"windows":windows.max(done),"current":current,"verified":verified,"partial":partial,"ms":ms})
+}
+
+/// The live tick (and `envlog_events`): progress of a deep reconstruction every 250 ms while the
+/// run records and while it rebuilds; when it is done, its results go into the finished log and
+/// the run's "ended" goes out.
+pub(crate) fn poll_recon() {
+    let Some((run, _p, finished)) = recon::job_state() else {
+        end_orphans(None);
+        RECON_POLL.store(false, std::sync::atomic::Ordering::Release);
+        return;
+    };
+    end_orphans(Some(&run));
+    let waiting = FINISHED.with(|f| f.borrow().iter().any(|x| x.log.run == run && x.rebuilding.is_some()));
+    if !finished {
+        let due = RECON_PUSHED.with(|t| t.get().is_none_or(|t| t.elapsed() >= Duration::from_millis(250)));
+        if due {
+            RECON_PUSHED.with(|t| t.set(Some(Instant::now())));
+            push(recon_push(&run));
+        }
+        return;
+    }
+    if !waiting {
+        // (the run still records, or its log is gone: nothing to fill in yet)
+        let running = RUN.with(|r| r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|x| x.opts.run == run)));
+        if !running {
+            let _ = recon::job_take(&run);
+            RECON_POLL.store(false, std::sync::atomic::Ordering::Release);
+        }
+        return;
+    }
+    // (its progress before the job goes: the last push says how many windows it rebuilt)
+    let mut done = recon_push(&run);
+    let Some((algs, note, report, hint)) = recon::job_take(&run) else { return };
+    // (the rebuild's memory is free now: its pages go back before the log is written, which
+    // needs a few hundred MB for a moment)
+    crate::memory_maintenance::collect_this_thread();
+    done["stage"] = json!("done");
+    done["verified"] = json!(algs.iter().filter(|a| a.status == "verified").count());
+    done["partial"] = json!(algs.iter().filter(|a| a.status != "verified").count());
+    let mut ended: Option<Json> = None;
+    FINISHED.with(|f| {
+        let mut f = f.borrow_mut();
+        let Some(x) = f.iter_mut().find(|x| x.log.run == run) else { return };
+        ended = x.rebuilding.take();
+        if let Some(c) = x.log.crypto.as_mut() {
+            c.recon = algs;
+            c.recon_note = note;
+            c.recon_report = report;
+            c.recon_hint = hint;
+        }
+        x.lua = None;
+        x.lua_plain = None;
+        x.json = None;
+        if let Some(sp) = x.spill.as_mut() {
+            if let Err(e) = finish_spill(sp, &x.log, x.total) {
+                eprintln!("envlog: spill of {run} not finished: {e}");
+            }
+        }
+    });
+    RECON_POLL.store(false, std::sync::atomic::Ordering::Release);
+    push(done);
+    if let Some(e) = ended {
+        push(e);
+    }
+}
+
+/// A finished log still waiting for a deep reconstruction that is gone (a later run of this VM
+/// replaced it before it stopped): it ends now with what it has, so its "ended" is not lost.
+fn end_orphans(job_run: Option<&str>) {
+    let mut ended: Vec<Json> = Vec::new();
+    FINISHED.with(|f| {
+        for x in f.borrow_mut().iter_mut().filter(|x| x.rebuilding.is_some() && job_run != Some(x.log.run.as_str())) {
+            if let Some(c) = x.log.crypto.as_mut() {
+                c.recon_note.get_or_insert_with(|| "the deep reconstruction was stopped before it finished (a new run started)".into());
+            }
+            x.lua = None;
+            x.lua_plain = None;
+            x.json = None;
+            if let Some(sp) = x.spill.as_mut() {
+                if let Err(e) = finish_spill(sp, &x.log, x.total) {
+                    eprintln!("envlog: spill of {} not finished: {e}", x.log.run);
+                }
+            }
+            ended.extend(x.rebuilding.take());
+        }
+    });
+    for e in ended {
+        push(e);
+    }
 }
 
 pub(crate) fn push(event: Json) {
@@ -1432,6 +1641,17 @@ pub(crate) fn fake_result(id: u64) -> Option<Json> {
     Some(FAKE_JOBS.with(|j| j.borrow_mut().remove(&id)).unwrap_or_else(|| json!({"error":"sandbox job gone"})))
 }
 
+/// A real request's result that is a failure: (refused by the sandbox's public-only guard
+/// before anything was sent, what the script saw).
+pub(super) fn http_failure(result: &Json) -> Option<(bool, String)> {
+    let err = result.get("error").and_then(Json::as_str)?;
+    // network::keep_public's refusal (local, private, the runner's own address; redirects
+    // too): nothing left the machine.
+    let refused = err.contains("env log sandbox");
+    let error = result.get("HttpError").and_then(Json::as_str).map_or_else(|| "no answer".to_owned(), |e| format!("HttpError: {e}"));
+    Some((refused, error))
+}
+
 /// A real job's result came back (network pump): attribute it.
 pub(crate) fn network_result(id: u64, result: &Json) {
     if !ACTIVE.with(Cell::get) {
@@ -1456,6 +1676,14 @@ pub(crate) fn network_result(id: u64, result: &Json) {
         }
     }
     let Some((tid, token)) = job else { return };
+    if let Some((refused, error)) = http_failure(result) {
+        ANNOTATIONS.with(|a| {
+            if let Ok(mut a) = a.try_borrow_mut() {
+                a.push((token, tid, Annotation::HttpFailed { refused, error }));
+            }
+        });
+        return;
+    }
     let resp_headers = result.get("Headers").and_then(Json::as_object).map(|h| h.keys().cloned().collect()).unwrap_or_default();
     let status = result.get("StatusCode").and_then(Json::as_u64).map(|s| s as u16);
     ANNOTATIONS.with(|a| {
@@ -1763,7 +1991,9 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
             });
             FINISHED.with(|f| {
                 for x in f.borrow().iter().filter(|x| x.ended.elapsed() < KEEP_FINISHED) {
-                    out.push(json!({"run":x.log.run,"state":x.log.state,"events":x.total.max(x.log.events.len() as u64),"started":x.log.started_unix_ms,"script_name":x.log.script.name,"mode":x.log.mode}));
+                    // (envdeep2: still rebuilding: "ended" has not gone out yet)
+                    let state = if x.rebuilding.is_some() { json!({"t":"running"}) } else { json!(x.log.state) };
+                    out.push(json!({"run":x.log.run,"state":state,"events":x.total.max(x.log.events.len() as u64),"started":x.log.started_unix_ms,"script_name":x.log.script.name,"mode":x.log.mode}));
                 }
             });
             Ok(Json::Array(out))
@@ -1854,6 +2084,8 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
         "stop" => {
             let running = RUN.with(|r| r.borrow().as_ref().is_some_and(|x| x.opts.run == run));
             if !running {
+                // (a deep trace still rebuilding: it stops now and keeps what it rebuilt)
+                recon::job_cancel(run);
                 return find_log(run, |_, _| json!({"state":"ended"})).ok_or_else(missing);
             }
             stop(lua, "stopped");
@@ -1873,10 +2105,16 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
             if running {
                 stop(lua, "stopped");
             }
+            recon::job_cancel(run);
             FINISHED.with(|f| f.borrow_mut().retain(|x| x.log.run != run));
             Ok(json!({}))
         }
-        "events" => Ok(Json::Array(take_pushes())),
+        "events" => {
+            if RECON_POLL.load(std::sync::atomic::Ordering::Acquire) {
+                poll_recon();
+            }
+            Ok(Json::Array(take_pushes()))
+        }
         _ => Err(format!("Unknown envlog request envlog.{verb}")),
     }
 }
@@ -1979,6 +2217,13 @@ pub(crate) fn network_calls() -> u64 {
 
 /// The finished log of `run` (tests and the session's end).
 pub(crate) fn finished_log(run: &str) -> Option<EnvLog> {
+    // (envdeep2: a deep trace's reconstruction finishes on its own thread; the log is complete
+    // when its "ended" went out)
+    let t0 = Instant::now();
+    while FINISHED.with(|f| f.borrow().iter().any(|x| x.log.run == run && x.rebuilding.is_some())) && t0.elapsed() < Duration::from_secs(300) {
+        poll_recon();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     FINISHED.with(|f| f.borrow().iter().find(|x| x.log.run == run).map(|x| x.log.clone()))
 }
 
