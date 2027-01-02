@@ -334,8 +334,7 @@ pub fn other_interfaces() -> Vec<String> {
 }
 
 /// Top the microphone queue up from the clip being fed: once fewer than `FEED_LOW` samples
-/// wait, the next `FEED_CHUNK` go in (each clamped: the last line of defence, as for
-/// `PushPcm`). Nothing is fed while capture is off (the clip is dropped then).
+/// wait, the next `FEED_CHUNK` go in (clips only; mic `PushPcm` is not clamped). Nothing is fed while capture is off (the clip is dropped then).
 const FEED_LOW: u64 = 3 * 48_000;
 const FEED_CHUNK: usize = 6 * 48_000;
 
@@ -562,9 +561,7 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, debug: Option<(PathBuf, u32)>
                         eng.dc_send(pc, dc, &msg, true);
                     }
                 }
-                Command::PushPcm { mut pcm, keep } => {
-                    // The last line of defence: nothing above -3.01 dBFS reaches the encoder.
-                    voice_dsp::clamp(&mut pcm);
+                Command::PushPcm { pcm, keep } => {
                     let taken = eng.push_pcm(&pcm);
                     dropped += (pcm.len() - taken) as u64;
                     if let Some(keep) = keep {

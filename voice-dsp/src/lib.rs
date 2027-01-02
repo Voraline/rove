@@ -6,7 +6,7 @@
 //!   (ITU-R BS.1770-4: K-weighting, 400 ms blocks, -70 LUFS absolute and -10 LU relative
 //!   gates), with at most [`MAX_GAIN_DB`] of boost;
 //! - a lookahead limiter with 4x oversampled true-peak detection holds -3 dBTP;
-//! - [`clamp`] is the last line of defence: no sample ever leaves Rove above
+//! - [`clamp`] is the last line of defence: no clip sample leaves Rove above
 //!   [`CEILING`] (-3.01 dBFS), whatever came before it.
 //!
 //! Pure Rust, no dependencies, no I/O.
@@ -405,7 +405,7 @@ fn round1(x: f32) -> f32 {
     (x * 10.0).round() / 10.0
 }
 
-/// Last line of defence: clamp every sample to ±CEILING. Worker calls it on ALL PCM.
+/// Last line of defence: clamp every sample to ±CEILING. Clips only; mic audio is not clamped.
 pub fn clamp(pcm: &mut [i16]) {
     for s in pcm.iter_mut() {
         *s = (*s).clamp(-CEILING, CEILING);

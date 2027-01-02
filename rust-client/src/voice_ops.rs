@@ -8,7 +8,7 @@
 //!   `voice_clip_bad_seq`, `voice_clip_store_full`).
 //! - `{"op":"voice_frames","talk_id","seq","pcm":"<base64, 1..5 × 960 samples>"}`: push-to-
 //!   talk audio, no reply. Taken only while that talk is live (the VM thread sets the
-//!   flag); clamped (no AGC) and queued with at most 400 ms waiting.
+//!   flag); queued as sent (no AGC, no clamp) with at most 400 ms waiting.
 //! - `{"op":"voice_stop","id"?,"reason"?}`: the microphone goes off at once (queue
 //!   dropped, capture off) from this thread; the VM thread then sends the mute events.
 //!   Answered ok when it has an id (no reply without one). A stop only ends what talks
@@ -255,8 +255,7 @@ fn frames(request: &Value) {
         TALK.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let mut pcm: Vec<i16> = bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-    voice_dsp::clamp(&mut pcm);
+    let pcm: Vec<i16> = bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
     TALK.last_frame_ms.store(now_ms(), Ordering::Release);
     TALK.frames.fetch_add((samples / voice_dsp::FRAME) as u64, Ordering::Relaxed);
     push(pcm);
