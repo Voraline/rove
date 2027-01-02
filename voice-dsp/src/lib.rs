@@ -20,7 +20,6 @@ pub const MAX_CLIP_SAMPLES: usize = 600 * 48_000;
 pub const CEILING: i16 = 23_170;
 pub const TARGET_LUFS: f32 = -18.0;
 pub const MAX_GAIN_DB: f32 = 12.0;
-pub const PTT_TARGET_RMS_DBFS: f32 = -20.0;
 /// The limiter's true-peak ceiling (dBTP).
 pub const TRUE_PEAK_DBTP: f32 = -3.0;
 
@@ -342,48 +341,6 @@ fn limit_offline(x: &mut [f64], ceiling: f64) {
     }
 }
 
-/// Streaming lookahead limiter (5 ms delay): a linear gain ramp that always reaches the
-/// gain a coming peak needs by the time it plays, 50 ms release.
-struct StreamLimiter {
-    delay: std::collections::VecDeque<f64>,
-    req: std::collections::VecDeque<f64>,
-    gain: f64,
-    coef: f64,
-    ceiling: f64,
-}
-
-impl StreamLimiter {
-    fn new(ceiling: f64) -> Self {
-        StreamLimiter {
-            delay: std::iter::repeat(0.0).take(LOOKAHEAD).collect(),
-            req: std::iter::repeat(1.0).take(LOOKAHEAD).collect(),
-            gain: 1.0,
-            coef: 1.0 - (-1.0 / (RELEASE_S * RATE as f64)).exp(),
-            ceiling,
-        }
-    }
-
-    fn process(&mut self, x: f64) -> f64 {
-        // Sample peak for streaming (the final clamp catches inter-sample overs).
-        let p = x.abs();
-        self.delay.push_back(x);
-        self.req.push_back(if p > self.ceiling { self.ceiling / p } else { 1.0 });
-        let out = self.delay.pop_front().unwrap_or(0.0);
-        let now_req = self.req.pop_front().unwrap_or(1.0);
-        // The steepest descent any queued requirement needs: reach req[j] within j+1 steps.
-        let mut step: f64 = 0.0;
-        for (j, r) in self.req.iter().enumerate() {
-            if *r < self.gain {
-                step = step.max((self.gain - r) / (j + 2) as f64);
-            }
-        }
-        let mut g = if step > 0.0 { self.gain - step } else { self.gain + (1.0 - self.gain) * self.coef };
-        g = g.min(now_req).min(1.0);
-        self.gain = g;
-        out * g
-    }
-}
-
 // ---------------------------------------------------------------- clips
 
 fn to_i16_clamped(x: &[f64]) -> Vec<i16> {
@@ -446,74 +403,6 @@ pub fn normalize_clip(mono48: &[f32]) -> Result<(Vec<i16>, ClipReport), DspError
 
 fn round1(x: f32) -> f32 {
     (x * 10.0).round() / 10.0
-}
-
-// ---------------------------------------------------------------- push-to-talk
-
-const PTT_GATE_DBFS: f64 = -55.0;
-const PTT_MIN_GAIN_DB: f64 = -20.0;
-const PTT_MAX_GAIN_DB: f64 = 12.0;
-const PTT_ATTACK_S: f64 = 0.010;
-const PTT_RELEASE_S: f64 = 0.500;
-
-/// Streaming PTT leveller: AGC toward PTT_TARGET_RMS_DBFS (gain -20..+12 dB,
-/// attack 10 ms, release 500 ms, no gain on < -55 dBFS noise), same limiter, clamp.
-/// The limiter delays the stream by 5 ms.
-pub struct StreamLeveler {
-    gain_db: f64,
-    /// Mean squares of the last 400 ms of frames above the gate (the AGC's level).
-    window: std::collections::VecDeque<(f64, usize)>,
-    attack: f64,
-    release: f64,
-    limiter: StreamLimiter,
-}
-
-impl Default for StreamLeveler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StreamLeveler {
-    pub fn new() -> Self {
-        StreamLeveler {
-            gain_db: 0.0,
-            window: std::collections::VecDeque::new(),
-            attack: 1.0 - (-1.0 / (PTT_ATTACK_S * RATE as f64)).exp(),
-            release: 1.0 - (-1.0 / (PTT_RELEASE_S * RATE as f64)).exp(),
-            limiter: StreamLimiter::new(db_to_lin(TRUE_PEAK_DBTP as f64)),
-        }
-    }
-
-    pub fn process(&mut self, frame: &mut [i16]) {
-        if frame.is_empty() {
-            return;
-        }
-        let (rms, _) = rms_peak_dbfs(frame);
-        // Below the gate the gain holds (noise is never boosted); otherwise the level is
-        // the RMS of the last 400 ms of speech, so syllables don't pump the gain.
-        let want = if (rms as f64) < PTT_GATE_DBFS {
-            self.gain_db.min(PTT_MAX_GAIN_DB)
-        } else {
-            let ms = frame.iter().map(|s| (*s as f64 / 32768.0).powi(2)).sum::<f64>();
-            self.window.push_back((ms, frame.len()));
-            while self.window.iter().map(|w| w.1).sum::<usize>() > 19_200 && self.window.len() > 1 {
-                self.window.pop_front();
-            }
-            let (sum, n) = self.window.iter().fold((0.0, 0usize), |(a, b), w| (a + w.0, b + w.1));
-            let level = lin_to_db((sum / n.max(1) as f64).sqrt());
-            (PTT_TARGET_RMS_DBFS as f64 - level).clamp(PTT_MIN_GAIN_DB, PTT_MAX_GAIN_DB)
-        };
-        let mut out = Vec::with_capacity(frame.len());
-        for s in frame.iter() {
-            let coef = if want < self.gain_db { self.attack } else { self.release };
-            self.gain_db += (want - self.gain_db) * coef;
-            let x = *s as f64 / 32768.0 * db_to_lin(self.gain_db);
-            out.push(self.limiter.process(x));
-        }
-        let pcm = to_i16_clamped(&out);
-        frame.copy_from_slice(&pcm);
-    }
 }
 
 /// Last line of defence: clamp every sample to ±CEILING. Worker calls it on ALL PCM.

@@ -8,7 +8,7 @@
 //!   `voice_clip_bad_seq`, `voice_clip_store_full`).
 //! - `{"op":"voice_frames","talk_id","seq","pcm":"<base64, 1..5 × 960 samples>"}`: push-to-
 //!   talk audio, no reply. Taken only while that talk is live (the VM thread sets the
-//!   flag); levelled, clamped and queued with at most 400 ms waiting.
+//!   flag); clamped (no AGC) and queued with at most 400 ms waiting.
 //! - `{"op":"voice_stop","id"?,"reason"?}`: the microphone goes off at once (queue
 //!   dropped, capture off) from this thread; the VM thread then sends the mute events.
 //!   Answered ok when it has an id (no reply without one). A stop only ends what talks
@@ -112,7 +112,6 @@ struct TalkShared {
     stop_requested: AtomicBool,
     dropped: AtomicU64,
     frames: AtomicU64,
-    leveler: Mutex<Option<voice_dsp::StreamLeveler>>,
     /// The clip now playing (never evicted).
     playing: Mutex<Option<String>>,
 }
@@ -124,7 +123,6 @@ static TALK: TalkShared = TalkShared {
     stop_requested: AtomicBool::new(false),
     dropped: AtomicU64::new(0),
     frames: AtomicU64::new(0),
-    leveler: Mutex::new(None),
     playing: Mutex::new(None),
 };
 
@@ -258,12 +256,6 @@ fn frames(request: &Value) {
         return;
     }
     let mut pcm: Vec<i16> = bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-    if let Ok(mut lev) = TALK.leveler.lock() {
-        let lev = lev.get_or_insert_with(voice_dsp::StreamLeveler::new);
-        for f in pcm.chunks_mut(voice_dsp::FRAME) {
-            lev.process(f);
-        }
-    }
     voice_dsp::clamp(&mut pcm);
     TALK.last_frame_ms.store(now_ms(), Ordering::Release);
     TALK.frames.fetch_add((samples / voice_dsp::FRAME) as u64, Ordering::Relaxed);
@@ -300,9 +292,6 @@ pub fn stop_now() {
 pub(crate) fn talk_begin(talk_id: &str) {
     if let Ok(mut t) = TALK.talk_id.lock() {
         *t = talk_id.to_owned();
-    }
-    if let Ok(mut l) = TALK.leveler.lock() {
-        *l = Some(voice_dsp::StreamLeveler::new());
     }
     TALK.last_frame_ms.store(now_ms(), Ordering::Release);
     TALK.dropped.store(0, Ordering::Relaxed);

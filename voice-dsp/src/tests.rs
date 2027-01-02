@@ -22,10 +22,6 @@ fn speechlike(rms_dbfs: f64, secs: f64) -> Vec<f32> {
     raw.iter().map(|x| (x * g) as f32).collect()
 }
 
-fn rms_db_f(x: &[f32]) -> f64 {
-    lin_to_db((x.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt())
-}
-
 /// Residual after removing the best-fit sinusoid at `freq`, relative to it (dB).
 fn residual_db(x: &[f32], freq: f64, rate: f64) -> f64 {
     let (mut ss, mut sc, mut cc, mut xs, mut xc) = (0.0, 0.0, 0.0, 0.0, 0.0);
@@ -143,43 +139,6 @@ fn stereo_is_averaged_to_mono() {
     let y: Vec<f32> = (0..9600).flat_map(|_| [0.5f32, 0.25]).collect();
     assert!(to_mono_48k(&y, 48_000, 2).iter().all(|s| (*s - 0.375).abs() < 1e-6));
     assert!(to_mono_48k(&y, 0, 2).is_empty());
-}
-
-fn level_stream(x: &[f32]) -> Vec<i16> {
-    let mut lev = StreamLeveler::new();
-    let mut out = Vec::new();
-    for chunk in x.chunks(FRAME) {
-        let mut f: Vec<i16> = chunk.iter().map(|s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16).collect();
-        lev.process(&mut f);
-        out.extend(f);
-    }
-    out
-}
-
-#[test]
-fn the_ptt_leveller_brings_quiet_speech_to_minus_20() {
-    let out = level_stream(&speechlike(-30.0, 6.0));
-    let (rms, _) = rms_peak_dbfs(&out[48_000..]);
-    assert!((rms - PTT_TARGET_RMS_DBFS).abs() <= 3.0, "{rms}");
-    assert!(out.iter().all(|s| s.unsigned_abs() <= CEILING as u16));
-    // -40 dBFS needs +20 dB; the boost stops at +12, so it lands near -28.
-    let out = level_stream(&speechlike(-40.0, 6.0));
-    let (rms, _) = rms_peak_dbfs(&out[48_000..]);
-    assert!((rms - -28.0).abs() <= 3.0, "{rms}");
-}
-
-#[test]
-fn the_ptt_leveller_never_passes_the_ceiling_and_does_not_boost_noise() {
-    let loud = level_stream(&sine(300.0, 1.0, 48_000, 2.0));
-    assert!(loud.iter().all(|s| s.unsigned_abs() <= CEILING as u16));
-    let (rms, _) = rms_peak_dbfs(&loud[9_600..]);
-    assert!((rms - -20.0).abs() <= 3.0, "{rms}");
-    // A -60 dBFS hiss stays at -60 (no gain under the gate).
-    let noise: Vec<f32> = (0..96_000u32).map(|i| ((i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5) * 2.0 * 0.0017).collect();
-    let before = rms_db_f(&noise[9_600..]);
-    let out = level_stream(&noise);
-    let (after, _) = rms_peak_dbfs(&out[9_600..]);
-    assert!((after as f64 - before).abs() < 1.0, "{before} -> {after}");
 }
 
 #[test]

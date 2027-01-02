@@ -973,8 +973,8 @@ async fn net_control(
 #[tauri::command]
 fn voice_send(state: State<'_, AppState>, ids: Vec<u32>, frame: Value) -> Res<()> {
     let allowed = match frame["op"].as_str() {
-        Some("voice_clip") => true,
-        Some("live") => matches!(frame["action"].as_str(), Some("voice.play" | "voice.stop" | "voice.leave" | "voice.status" | "voice.scripts" | "voice.gain" | "voice.eq")),
+        Some("voice_clip" | "voice_frames") => true,
+        Some("live") => matches!(frame["action"].as_str(), Some("voice.play" | "voice.stop" | "voice.leave" | "voice.status" | "voice.scripts" | "voice.gain" | "voice.eq" | "voice.ptt_start" | "voice.ptt_stop")),
         _ => false,
     };
     if !allowed {
